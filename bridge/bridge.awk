@@ -1,4 +1,4 @@
-# dn8-bridge v0 (2026-11-28): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.1 (2026-11-28): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #
 # 쓰는 법(차):  logcat -v threadtime -s ExSL ClusterService SystemService | busybox awk -f bridge.awk | busybox nc <콤마IP> 7712
 # 시험(PC):     awk -v DEBUG=1 -f bridge.awk < 기록.log
@@ -21,6 +21,7 @@
 #   UNKNOWN_LIMIT 도로 제한속도를 모를 때 보낼 값(0이면 당근이 30으로 처리)    기본 0
 #   HB           보내는 최소 주기(초)                                         기본 1
 #   STALE        달리는 중 이 초 동안 갱신이 없으면 그 항목을 내림             기본 4
+#   ZONE_OFF     보호구역 "항목 없음"이 이 초 이어지면 구역을 벗어난 것으로 봄   기본 1
 #   DEBUG        1이면 상태 변화를 표준오류로 찍음
 #
 # busybox 1.8.1 awk에서 돌게 썼다: gensub·strftime·systime·배열 길이·정규식 반복 횟수 {n}을 쓰지 않는다.
@@ -53,9 +54,14 @@ function tsec(t,   a, n) {
   return n
 }
 
+function newer(a, b) { return a > b ? a : b }
+
 function mark() { if (!dirty) dirty_t = now; dirty = 1 }
 
-function dbg(m) { if (DEBUG) print "# " $1 " " $2 " " m > "/dev/stderr" }
+function dbg(m) {
+  # "/dev/stderr"에 직접 쓰면 표준오류가 파일일 때 그 파일을 처음부터 덮어쓰는 awk가 있어 cat을 거친다
+  if (DEBUG) { print "# " $1 " " $2 " " m | "cat 1>&2"; close("cat 1>&2") }
+}
 
 function cam_clear(why) {
   if (cam_on) dbg("camera off (" why ", last " cam_dist " m)")
@@ -114,10 +120,11 @@ BEGIN {
   if (UNKNOWN_LIMIT == "") UNKNOWN_LIMIT = 0
   if (HB == "") HB = 1
   if (STALE == "") STALE = 4
-  SCHOOL_CAP += 0; SCHOOL_HOLD += 0; UNKNOWN_LIMIT += 0; HB += 0; STALE += 0
+  if (ZONE_OFF == "") ZONE_OFF = 1
+  SCHOOL_CAP += 0; SCHOOL_HOLD += 0; UNKNOWN_LIMIT += 0; HB += 0; STALE += 0; ZONE_OFF += 0
   speed = -1; link_class = 0; road_limit = 0
   cam_on = 0; safe_on = 0; zone = 0; zone_none_t = 0
-  last_t = 0; day_off = 0; last_emit = 0; dirty = 0
+  last_t = 0; day_off = 0; last_emit = 0; dirty = 0; stop_t = 0
 }
 
 {
@@ -180,15 +187,17 @@ index($0, "Vehicle Speed Changed to") > 0 {
 }
 
 {
-  # 보호구역 상태 해제: "항목 없음"이 2초 이어지면 구역을 벗어난 것으로 본다
-  if (zone && zone_none_t > 0 && now - zone_none_t >= 2) { zone = 0; zone_none_t = 0; dbg("school zone: left"); mark() }
+  # 보호구역 상태 해제: "항목 없음"이 ZONE_OFF초 이어지면 구역을 벗어난 것으로 본다
+  if (zone && zone_none_t > 0 && now - zone_none_t >= ZONE_OFF) { zone = 0; zone_none_t = 0; dbg("school zone: left"); mark() }
 
-  # 달리는 중인데 갱신이 끊긴 항목은 내린다(정차 중에는 값이 안 바뀌어 줄이 없으므로 유지)
+  # 달리는 중인데 갱신이 끊긴 항목은 내린다(정차 중에는 값이 안 바뀌어 줄이 없으므로 유지).
+  # 정차했다 출발한 직후에는 마지막 정차 시각부터 센다(출발하자마자 내려가는 것을 막음).
+  if (speed >= 0 && speed <= 5) stop_t = now
   if (speed > 5 || speed < 0) {
     lim_stale = (speed < 0) ? STALE * 2.5 : STALE
-    if (cam_on && now - cam_t > lim_stale) { cam_clear("stale"); mark() }
-    if (safe_on && now - safe_t > lim_stale) { safe_clear("stale"); mark() }
-    if (zone && now - zone_t > lim_stale * 2.5) { zone = 0; zone_none_t = 0; dbg("school zone: left (stale)"); mark() }
+    if (cam_on && now - newer(cam_t, stop_t) > lim_stale) { cam_clear("stale"); mark() }
+    if (safe_on && now - newer(safe_t, stop_t) > lim_stale) { safe_clear("stale"); mark() }
+    if (zone && now - newer(zone_t, stop_t) > lim_stale * 2.5) { zone = 0; zone_none_t = 0; dbg("school zone: left (stale)"); mark() }
   }
 
   if ((dirty && now - dirty_t >= 0.3) || now - last_emit >= HB) emit()
