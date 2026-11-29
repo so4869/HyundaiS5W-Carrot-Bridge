@@ -1,4 +1,4 @@
-# dn8-bridge v0.1 (2026-11-28): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.2 (2026-11-29): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #
 # 쓰는 법(차):  logcat -v threadtime -s ExSL ClusterService SystemService | busybox awk -f bridge.awk | busybox nc <콤마IP> 7712
 # 시험(PC):     awk -v DEBUG=1 -f bridge.awk < 기록.log
@@ -22,7 +22,8 @@
 #   HB           보내는 최소 주기(초)                                         기본 1
 #   STALE        달리는 중 이 초 동안 갱신이 없으면 그 항목을 내림             기본 4
 #   ZONE_OFF     보호구역 "항목 없음"이 이 초 이어지면 구역을 벗어난 것으로 봄   기본 1
-#   DEBUG        1이면 상태 변화를 표준오류로 찍음
+#   DEBUG        1이면 상태 변화를 DBGFILE에 덧붙여 적음
+#   DBGFILE      디버그 줄을 적을 파일                                         기본 /dev/stderr
 #
 # busybox 1.8.1 awk에서 돌게 썼다: gensub·strftime·systime·배열 길이·정규식 반복 횟수 {n}을 쓰지 않는다.
 
@@ -59,8 +60,9 @@ function newer(a, b) { return a > b ? a : b }
 function mark() { if (!dirty) dirty_t = now; dirty = 1 }
 
 function dbg(m) {
-  # "/dev/stderr"에 직접 쓰면 표준오류가 파일일 때 그 파일을 처음부터 덮어쓰는 awk가 있어 cat을 거친다
-  if (DEBUG) { print "# " $1 " " $2 " " m | "cat 1>&2"; close("cat 1>&2") }
+  # 덧붙이기(>>)로 쓴다: ">"는 표준오류가 파일일 때 그 파일을 처음부터 덮어쓰는 awk가 있고,
+  # 명령으로 넘기는 방식(print | "cmd")은 차의 busybox 1.8.1 awk에서 동작하지 않는다(2026-11-29 실차 확인).
+  if (DEBUG) { print "# " $1 " " $2 " " m >> DBGFILE; close(DBGFILE) }
 }
 
 function cam_clear(why) {
@@ -121,6 +123,7 @@ BEGIN {
   if (HB == "") HB = 1
   if (STALE == "") STALE = 4
   if (ZONE_OFF == "") ZONE_OFF = 1
+  if (DBGFILE == "") DBGFILE = "/dev/stderr"
   SCHOOL_CAP += 0; SCHOOL_HOLD += 0; UNKNOWN_LIMIT += 0; HB += 0; STALE += 0; ZONE_OFF += 0
   speed = -1; link_class = 0; road_limit = 0
   cam_on = 0; safe_on = 0; zone = 0; zone_none_t = 0
