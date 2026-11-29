@@ -1,15 +1,17 @@
-# dn8-bridge v0.5 (2026-11-30): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.6 (2026-11-30): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+#   v0.6: 도로 제한속도 조회(limit.awk v1)를 이 스크립트 안으로 합침. logcat 1개 -> awk 1개 -> nc 1개.
 #
 # 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
-#               logcat -v threadtime -s ExSL ClusterService SystemService dn8bridge dn8limit | busybox awk -v MARK=$M -f bridge.awk | busybox nc <콤마IP> 7712
-# 시험(PC):     awk -v DEBUG=1 -f bridge.awk < 기록.log
+#               logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge \
+#                 | busybox awk -v MARK=$M -v TILES=<칸폴더> -f bridge.awk | busybox nc <콤마IP> 7712
+# 시험(PC):     awk -v DEBUG=1 -v DBGFILE=/dev/stderr -v TILES=tiles -f bridge.awk < 기록.log
 #
 # 범위(1단계): 가까운 거리 값만 쓴다. 거리 추적 없음.
 #   - ExSL [GUIDE] updateAlertMainSafeInfo   : 방지턱(safeType 1) 남은 거리, 보호구역 안 상태(safeType 13)
 #   - ExSL [GUIDE] updateAlertMainCameraInfo : 카메라·구간단속 종류, 제한속도, 남은 거리
 #   - ClusterService updateSLIFNaviInformation: 도로 제한속도(mapSource 1), 도로 종류(linkClass)
 #   - SystemService Vehicle Speed Changed    : 차속(정차 판단용)
-#   - dn8limit <값>                          : 헤드유닛의 별도 프로세스가 공공데이터로 찾은 도로 제한속도(아래 FILL)
+#   - CoNA [ENGINE][POS_15]                  : 내비의 지도 매칭 위치 -> 공공데이터 칸 파일에서 도로 제한속도 조회(아래 FILL)
 #   2km 앞 예고(PROLONG), 회전 안내, GreenZone은 이 판에서 읽지 않는다.
 #
 # 받는 쪽: carrot_man.py carrot_navi_tcp_server -> {"rgdata":{...}} -> carrot_serv.update().
@@ -24,27 +26,35 @@
 #   HB           보내는 최소 주기(초)                                         기본 1
 #   STALE        달리는 중 이 초 동안 갱신이 없으면 그 항목을 내림             기본 4
 #   ZONE_OFF     보호구역 "항목 없음"이 이 초 이어지면 구역을 벗어난 것으로 봄   기본 1
-#   FILL         1이면 내비가 도로 제한속도를 모를 때 dn8limit 값으로 채움(0 = 끔)           기본 1
-#   FILL_AGE     dn8limit 값이 이 초보다 오래되면 쓰지 않음                                 기본 3
-#   FILL_MAX     dn8limit 값이 이보다 크면 쓰지 않음(아래 설명)                             기본 60
+#   FILL         1이면 내비가 도로 제한속도를 모를 때 조회 값으로 채움(0 = 조회 자체를 안 함)   기본 1
+#   FILL_MAX     조회 값이 이보다 크면 쓰지 않음(아래 설명)                                  기본 60
+#   TILES        칸 파일 폴더(<TILES>/<int(경도*100)>/<int(위도*100)>.t). 비우면 조회 안 함    기본 없음
+#   STATFILE     있으면 1분마다 덮어씀: "run <MARK> secs <s> moving <s> filled <s> over60 <s> max <값>"
+#   LK_HOLD(3) LK_LOST(5) LK_STALE(3) MINSPD(1.5) RADIUS(20) HDGTOL(45) OVERLAP(limit|strict): 조회 규칙(아래)
 #   MARK         이 문자열이 든 줄이 나올 때까지는 상태만 따라가고 보내지 않음(아래 설명)      기본 없음
-#   DEBUG        1이면 상태 변화를 DBGFILE에 덧붙여 적음
-#   DBGFILE      디버그 줄을 적을 파일                                         기본 /dev/stderr
+#   DEBUG        1이면 상태 변화를 DBGFILE에 덧붙여 적음(DBGFILE을 안 주면 적지 않음)
+#   DBGFILE      디버그 줄을 적을 파일. 기본값 없음(차에는 /dev/stderr가 없다)
 #
 # MARK: logcat은 시작할 때 버퍼에 남은 지난 줄부터 내보낸다. 그대로 두면 몇십 초 전의 카메라·방지턱이
 #   잠깐 다시 전송된다. 시작 직전에 `log -t dn8bridge <표시>`로 로그에 표시를 남기고 그 문자열을 MARK로 주면,
 #   표시 줄을 만나기 전까지는 상태만 갱신하고 전송하지 않는다(시계에 의존하지 않음).
 #
-# FILL: 순정 내비는 시내 도로 대부분에서 제한속도를 주지 않는다(0). 헤드유닛의 다른 프로세스가 내비 위치와
-#   공공데이터(표준노드링크)로 제한속도를 찾아 `log -t dn8limit <값>`으로 1초마다 로그에 남기면, 이 스크립트는
-#   내비 값이 0일 때만 그 값을 쓴다. 값이 0이거나 30 미만이거나 FILL_MAX 초과이거나 FILL_AGE초보다 오래됐으면 쓰지 않는다
-#   (그 프로세스가 죽으면 몇 초 안에 지금과 같은 동작으로 돌아간다). 내비가 준 값은 바꾸지 않는다.
+# FILL: 순정 내비는 시내 도로 대부분에서 제한속도를 주지 않는다(0). 내비의 지도 매칭 위치로 공공데이터(표준노드링크)
+#   칸 파일에서 제한속도를 찾아, 내비 값이 0일 때만 그 값을 쓴다. 내비가 준 값은 바꾸지 않는다.
+#   조회 값이 0(모름)이거나 FILL_MAX 초과이면 쓰지 않는다. 칸 파일이 없거나 읽지 못하면 모름이다(단속·방지턱 전송은 그대로).
+#   매칭(위치 한 점마다): 진행 방향 차 HDGTOL도 이내이고 RADIUS m 이내인 링크 중 가장 가까운 것. 제한이 0이면 모름.
+#     RADIUS 안에 같은 방향인데 제한이 다른 링크가 있으면 모름(고가·지하차도·측도를 잘못 고르는 것 방지).
+#     OVERLAP=strict 이면 RADIUS 안에 겹친 구간 표시 링크가 하나라도 있으면 모름.
+#   채택: 더 높은 값(모름에서 처음 포함)은 같은 값이 LK_HOLD초 이어져야, 더 낮은 값은 같은 값 두 표본이면 채택(틀려도 낮은 쪽이 안전).
+#     맞는 링크가 LK_LOST초 없으면 버림. 위치가 LK_STALE초 넘게 안 오면 0. 속도가 MINSPD m/s 미만이면 직전 값 유지. 30~110의 10 단위만.
 #   FILL_MAX: 내비가 제한속도를 모르는 곳은 내비 도로 등급 0(이면·일반 시내 도로)뿐이었고(주행 기록 교차표),
 #   고속·도시고속·간선에서는 내비가 항상 값을 줬다. 그러니 내비가 모르는데 데이터가 70 이상을 주면
 #   옆이나 위의 고속 도로 링크에 잘못 붙은 것일 가능성이 높다. 그런 값은 버린다.
-#   파일을 읽지 않고 로그 줄로 받는 이유: 이 awk에서 파일 getline이 멈춘다는 보고가 있어 피했다.
+#   v0.5까지는 조회를 다른 프로세스(limit.awk)가 하고 로그 줄(dn8limit)로 넘겼다. 합친 이유: logcat·프로세스 하나씩 줄이고
+#   매초 log 명령 실행과 로그를 한 바퀴 도는 지연을 없앤다. 조회 계산은 limit.awk v1(sha256 a9677a41…)과 같다.
 #
-# busybox 1.8.1 awk에서 돌게 썼다: gensub·strftime·systime·배열 길이·정규식 반복 횟수 {n}을 쓰지 않는다.
+# busybox 1.8.1 awk에서 돌게 썼다: gensub·strftime·systime·배열 길이·정규식 반복 횟수 {n}·atan2(차에서 죽음)를 쓰지 않는다.
+# 파일은 getline < 파일 로 읽고, 연 적 없는 파일은 close() 하지 않는다.
 
 function br(s, key,   i, r, j) {
   # "key[값]" 꼴. 못 찾으면 "".
@@ -94,6 +104,136 @@ function safe_clear(why) {
   safe_on = 0; safe_type = 0; safe_dist = 0
 }
 
+# --- 도로 제한속도 조회(limit.awk v1에서 옮김) ---
+function absf(x) { return x < 0 ? -x : x }
+# 방위각(도, 0~360, 북=0 시계방향) = atan2(dx, dy). busybox 1.8.1 awk의 atan2()는 차에서 Segmentation fault로 죽어서(11-30)
+# 다항식 아크탄젠트로 직접 계산한다(Abramowitz-Stegun 4.4.49, 오차 약 1e-5 rad).
+function atanp(x,   z) { z = x * x; return x * (0.9998660 + z * (-0.3302995 + z * (0.1801410 + z * (-0.0851330 + z * 0.0208351)))) }
+function bearing(dx, dy,   a) {
+  if (dx == 0 && dy == 0) return 0
+  if (absf(dx) <= absf(dy)) { a = atanp(dx / dy); if (dy < 0) a += (dx >= 0) ? 3.14159265 : -3.14159265 }
+  else a = ((dx > 0) ? 1.57079633 : -1.57079633) - atanp(dy / dx)
+  a = a * 180 / 3.14159265; if (a < 0) a += 360
+  return a
+}
+function hdiff(a, b,   d) { d = absf(a - b); while (d >= 360) d -= 360; return d > 180 ? 360 - d : d }
+
+# 칸 파일 읽기: 줄 = "제한 표시 x1 y1 x2 y2 ..."(칸 원점에서 1e-5도 단위)
+function load_tile(ix, iy,   f, line, n, a, k, j, r) {
+  nl = 0; tix = ix; tiy = iy
+  f = TILES "/" ix "/" iy ".t"
+  r = (getline line < f)
+  if (r <= 0) { dbg("lk tile " ix "/" iy " none"); return }
+  while (r > 0) {
+    n = split(line, a, " ")
+    if (n >= 6) {
+      nl++; lspd[nl] = a[1] + 0; lflag[nl] = a[2] + 0; lnp[nl] = int((n - 2) / 2)
+      for (j = 1; j <= lnp[nl]; j++) { lx[nl, j] = a[1 + 2 * j] + 0; ly[nl, j] = a[2 + 2 * j] + 0 }
+    }
+    r = (getline line < f)
+  }
+  close(f)
+  dbg("lk tile " ix "/" iy " links " nl)
+}
+
+# 한 점 매칭: 돌려주는 값 = 제한(30~110) 또는 0(모름)
+function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, ay, bx, by, L, u, d, sh, best, bestd, bests, conflict, other) {
+  qx = (lon - tix / 100) * 100000; qy = (lat - tiy / 100) * 100000
+  kx = 1.11320 * cos(lat * 3.14159265 / 180); ky = 1.10574         # 1e-5도 → m
+  R = RADIUS / ky + 2
+  bestd = RADIUS + 1; bests = -1; conflict = 0
+  for (k = 1; k <= nl; k++) {
+    for (j = 1; j < lnp[k]; j++) {
+      x1 = lx[k, j]; y1 = ly[k, j]; x2 = lx[k, j + 1]; y2 = ly[k, j + 1]
+      if ((x1 < x2 ? x1 : x2) - R > qx || (x1 > x2 ? x1 : x2) + R < qx) continue
+      if ((y1 < y2 ? y1 : y2) - R > qy || (y1 > y2 ? y1 : y2) + R < qy) continue
+      ax = (x2 - x1) * kx; ay = (y2 - y1) * ky; bx = (qx - x1) * kx; by = (qy - y1) * ky
+      L = ax * ax + ay * ay; u = (L == 0) ? 0 : (ax * bx + ay * by) / L
+      if (u < 0) u = 0; if (u > 1) u = 1
+      d = sqrt((bx - u * ax) ^ 2 + (by - u * ay) ^ 2)
+      if (d > RADIUS) continue
+      if (lflag[k]) conflict = 1
+      if (L == 0) continue
+      sh = bearing(ax, ay)
+      if (hdiff(sh, hd) > HDGTOL) continue
+      cand[k] = 1
+      if (d < bestd) { bestd = d; bests = lspd[k]; best = k }
+    }
+  }
+  if (bests < 0) { last_why = "no-link"; clear_cand(); return 0 }
+  if (conflict && OVERLAP == "strict") { last_why = "overlap"; clear_cand(); return 0 }
+  other = 0
+  for (k = 1; k <= nl; k++) if ((k in cand) && k != best && lspd[k] > 0 && lspd[k] != bests) other = 1
+  clear_cand()
+  if (other) { last_why = "conflict-limit"; return 0 }
+  if (bests == 0) { last_why = "unknown-link"; return 0 }
+  last_why = "ok " int(bestd + 0.5) "m"
+  return bests
+}
+function clear_cand(   k) { for (k in cand) delete cand[k] }
+
+# 채택 규칙
+function valid(v) { return v >= 30 && v <= 110 && v % 10 == 0 }
+function on_fix(t, v) {
+  last_fix = t
+  if (!valid(v)) {
+    cand_v = 0
+    if (cur > 0 && t - last_match > LK_LOST) { dbg("lk drop " cur " (lost)"); cur = 0 }
+    return
+  }
+  last_match = t
+  if (v == cur) { cand_v = 0; return }
+  if (v != cand_v) { cand_v = v; cand_t = t; return }
+  # 낮아짐(채택 값보다 작음)은 같은 값 두 표본이면 바로, 높아짐(모름에서 처음 포함)은 LK_HOLD초 (11-30)
+  if ((cur > 0 && v < cur) || t - cand_t >= LK_HOLD) { dbg("lk adopt " v " (was " cur ")"); cur = v; cand_v = 0 }
+}
+function value_now(t) {
+  if (t - last_fix > LK_STALE) return 0
+  if (cur > 0 && t - last_match > LK_LOST) return 0
+  return cur
+}
+
+# 위치 한 줄(CoNA [ENGINE][POS_15]) 처리. limit.awk v1의 본문과 같다.
+function lk_pos(   p, q, c, lon, lat, dx, dy, step, dt, spd, hd, ix, iy, mv) {
+  p = index($0, "("); q = index($0, ")")
+  if (!(p > 0 && q > p)) return
+  split(substr($0, p + 1, q - p - 1), c, ",")
+  lon = (c[1] + 0) / 360000; lat = (c[2] + 0) / 360000
+  if (!(lon > 120 && lat > 30)) return
+  if (have_prev) {
+    dx = (lon - plon) * 111320 * cos(lat * 3.14159265 / 180); dy = (lat - plat) * 110574
+    step = sqrt(dx * dx + dy * dy); dt = now - pfix_t
+    spd = (dt > 0) ? step / dt : 0
+    moving = (spd >= MINSPD)
+    if (spd < MINSPD) {
+      last_fix = now
+      if (cur > 0) last_match = now               # 정차 중: 직전 값 유지
+    } else {
+      hd = bearing(dx, dy)
+      ix = int(lon * 100); iy = int(lat * 100)
+      if (ix != tix || iy != tiy) load_tile(ix, iy)
+      mv = match_pt(lon, lat, hd)
+      if (mv != lastv || last_why != lastwhy) { dbg("lk match " mv " " last_why); lastv = mv; lastwhy = last_why }
+      on_fix(now, mv)
+    }
+  } else last_fix = now
+  plon = lon; plat = lat; pfix_t = now; have_prev = 1
+}
+
+# 1초에 한 번: 지금 채워도 되는 값을 정하고 통계를 센다
+function lk_tick(   s, fv, mv) {
+  s = int(now)
+  if (s == lk_sec) return
+  lk_sec = s; fv = value_now(now)
+  if (fv != fill_v) { dbg("fill limit " fill_v " -> " fv); fill_v = fv; mark() }
+  nsec++; mv = (moving && now - last_fix <= LK_STALE); if (mv) nmov++; if (mv && fv > 0) nfill++
+  if (fv > 60) { over60++; if (fv > max60) max60 = fv }
+  if (STATFILE != "" && s - stat_t >= 60) {
+    stat_t = s
+    print "run " (MARK == "" ? "-" : MARK) " secs " nsec " moving " nmov " filled " nfill " over60 " over60 " max " max60 > STATFILE; close(STATFILE)
+  }
+}
+
 function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js) {
   if (!live) { last_emit = now; dirty = 0; return }
   sdi = -1; lim = 0; dist = 0; bt = -1; bs = 0; bd = 0; pt = -1; pd = 0
@@ -121,7 +261,7 @@ function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js) {
 
   rl = UNKNOWN_LIMIT
   if (road_limit > 0) rl = road_limit
-  else if (FILL && fill_v >= 30 && fill_v <= FILL_MAX && now - fill_t <= FILL_AGE) rl = fill_v
+  else if (FILL && fill_v >= 30 && fill_v <= FILL_MAX) rl = fill_v
   rc = (link_class == 1) ? 1 : 5
 
   js = "{\"rgdata\":{\"nRoadLimitSpeed\":" rl ",\"roadcate\":" rc
@@ -145,12 +285,22 @@ BEGIN {
   if (HB == "") HB = 1
   if (STALE == "") STALE = 4
   if (ZONE_OFF == "") ZONE_OFF = 1
-  if (DBGFILE == "") DBGFILE = "/dev/stderr"
+  if (DBGFILE == "") DEBUG = 0
   live = (MARK == "") ? 1 : 0
   if (FILL == "") FILL = 1
-  if (FILL_AGE == "") FILL_AGE = 3
   if (FILL_MAX == "") FILL_MAX = 60
-  FILL += 0; FILL_AGE += 0; FILL_MAX += 0; fill_v = 0; fill_t = 0
+  FILL += 0; FILL_MAX += 0; fill_v = 0
+  if (LK_HOLD == "") LK_HOLD = 3
+  if (LK_LOST == "") LK_LOST = 5
+  if (LK_STALE == "") LK_STALE = 3
+  if (MINSPD == "") MINSPD = 1.5
+  if (RADIUS == "") RADIUS = 20
+  if (HDGTOL == "") HDGTOL = 45
+  if (OVERLAP == "") OVERLAP = "limit"
+  LK_HOLD += 0; LK_LOST += 0; LK_STALE += 0; MINSPD += 0; RADIUS += 0; HDGTOL += 0
+  LK = (FILL && TILES != "") ? 1 : 0
+  tix = -1; tiy = -1; nl = 0; cur = 0; cand_v = 0; last_fix = -1000; last_match = -1000; have_prev = 0; lk_sec = -1
+  over60 = 0; max60 = 0; stat_t = 0; nsec = 0; nmov = 0; nfill = 0; moving = 0
   SCHOOL_CAP += 0; SCHOOL_HOLD += 0; UNKNOWN_LIMIT += 0; HB += 0; STALE += 0; ZONE_OFF += 0
   speed = -1; link_class = 0; road_limit = 0
   cam_on = 0; safe_on = 0; zone = 0; zone_none_t = 0
@@ -162,9 +312,17 @@ BEGIN {
   if ($2 !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) next
   now = tsec($2); last_t = now
   if (!live && index($0, MARK) > 0) { live = 1; dbg("mark seen: sending from here"); mark() }
+  # CoNA 줄은 양이 많다(주행 중 초당 수십 줄). 꼬리표로 먼저 갈라 아래 내비 항목 검사를 건너뛴다.
+  # threadtime은 여섯째 칸이 꼬리표, time은 셋째 칸이 "I/CoNA" 꼴
+  cona = ($6 == "CoNA" || substr($3, 2, 5) == "/CoNA")
 }
 
-index($0, "updateAlertMainSafeInfo") > 0 {
+# 표시 줄 전의 위치는 쓰지 않는다(버퍼에 남은 지난 위치로 칸 파일을 읽지 않게)
+cona {
+  if (LK && live && index($0, "[POS_15]") > 0) lk_pos()
+}
+
+!cona && index($0, "updateAlertMainSafeInfo") > 0 {
   t = br($0, "_type"); st = br($0, "safeType"); rd = br($0, "remainDist")
   if (t == "" || st == "" || rd == "") next
   t += 0; st += 0; rd += 0
@@ -185,7 +343,7 @@ index($0, "updateAlertMainSafeInfo") > 0 {
   mark()
 }
 
-index($0, "updateAlertMainCameraInfo") > 0 {
+!cona && index($0, "updateAlertMainCameraInfo") > 0 {
   t = br($0, " type"); ct = br($0, "cameraType"); sl = br($0, "speedLimit"); rd = br($0, "remainDist")
   if (t == "" || ct == "" || sl == "" || rd == "") next
   t += 0; ct += 0; sl += 0; rd += 0
@@ -198,12 +356,12 @@ index($0, "updateAlertMainCameraInfo") > 0 {
   mark()
 }
 
-index($0, "updateAlertSubCameraInfo") > 0 {
+!cona && index($0, "updateAlertSubCameraInfo") > 0 {
   # 한 주기(약 0.6초)의 마지막 줄: 여기서 한 번 보낸다
   if (dirty) emit()
 }
 
-index($0, "updateSLIFNaviInformation") > 0 {
+!cona && index($0, "updateSLIFNaviInformation") > 0 {
   sl = kv($0, "speedLimit"); lc = kv($0, "linkClass"); ms = kv($0, "mapSource"); te = kv($0, "tollExit")
   if (lc >= 0 && lc != link_class) { dbg("linkClass " link_class " -> " lc); link_class = lc; mark() }
   if (ms == 1 && te != 1) {
@@ -212,21 +370,14 @@ index($0, "updateSLIFNaviInformation") > 0 {
   }
 }
 
-index($0, "dn8limit") > 0 {
-  i = index($0, "dn8limit:")
-  if (i > 0) {
-    v = substr($0, i + 9) + 0
-    if (v != fill_v) { dbg("fill limit " fill_v " -> " v); mark() }
-    fill_v = v; fill_t = now
-  }
-}
-
-index($0, "Vehicle Speed Changed to") > 0 {
+!cona && index($0, "Vehicle Speed Changed to") > 0 {
   i = index($0, "Changed to :")
   if (i > 0) { speed = substr($0, i + 12) + 0 }
 }
 
 {
+  if (LK && live) lk_tick()
+
   # 보호구역 상태 해제: "항목 없음"이 ZONE_OFF초 이어지면 구역을 벗어난 것으로 본다
   if (zone && zone_none_t > 0 && now - zone_none_t >= ZONE_OFF) { zone = 0; zone_none_t = 0; dbg("school zone: left"); mark() }
 
