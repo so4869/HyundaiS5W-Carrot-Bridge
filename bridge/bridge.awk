@@ -1,7 +1,7 @@
-# dn8-bridge v0.3 (2026-11-29): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.5 (2026-11-30): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #
 # 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
-#               logcat -v threadtime -s ExSL ClusterService SystemService dn8bridge | busybox awk -v MARK=$M -f bridge.awk | busybox nc <콤마IP> 7712
+#               logcat -v threadtime -s ExSL ClusterService SystemService dn8bridge dn8limit | busybox awk -v MARK=$M -f bridge.awk | busybox nc <콤마IP> 7712
 # 시험(PC):     awk -v DEBUG=1 -f bridge.awk < 기록.log
 #
 # 범위(1단계): 가까운 거리 값만 쓴다. 거리 추적 없음.
@@ -9,6 +9,7 @@
 #   - ExSL [GUIDE] updateAlertMainCameraInfo : 카메라·구간단속 종류, 제한속도, 남은 거리
 #   - ClusterService updateSLIFNaviInformation: 도로 제한속도(mapSource 1), 도로 종류(linkClass)
 #   - SystemService Vehicle Speed Changed    : 차속(정차 판단용)
+#   - dn8limit <값>                          : 헤드유닛의 별도 프로세스가 공공데이터로 찾은 도로 제한속도(아래 FILL)
 #   2km 앞 예고(PROLONG), 회전 안내, GreenZone은 이 판에서 읽지 않는다.
 #
 # 받는 쪽: carrot_man.py carrot_navi_tcp_server -> {"rgdata":{...}} -> carrot_serv.update().
@@ -23,6 +24,9 @@
 #   HB           보내는 최소 주기(초)                                         기본 1
 #   STALE        달리는 중 이 초 동안 갱신이 없으면 그 항목을 내림             기본 4
 #   ZONE_OFF     보호구역 "항목 없음"이 이 초 이어지면 구역을 벗어난 것으로 봄   기본 1
+#   FILL         1이면 내비가 도로 제한속도를 모를 때 dn8limit 값으로 채움(0 = 끔)           기본 1
+#   FILL_AGE     dn8limit 값이 이 초보다 오래되면 쓰지 않음                                 기본 3
+#   FILL_MAX     dn8limit 값이 이보다 크면 쓰지 않음(아래 설명)                             기본 60
 #   MARK         이 문자열이 든 줄이 나올 때까지는 상태만 따라가고 보내지 않음(아래 설명)      기본 없음
 #   DEBUG        1이면 상태 변화를 DBGFILE에 덧붙여 적음
 #   DBGFILE      디버그 줄을 적을 파일                                         기본 /dev/stderr
@@ -30,6 +34,15 @@
 # MARK: logcat은 시작할 때 버퍼에 남은 지난 줄부터 내보낸다. 그대로 두면 몇십 초 전의 카메라·방지턱이
 #   잠깐 다시 전송된다. 시작 직전에 `log -t dn8bridge <표시>`로 로그에 표시를 남기고 그 문자열을 MARK로 주면,
 #   표시 줄을 만나기 전까지는 상태만 갱신하고 전송하지 않는다(시계에 의존하지 않음).
+#
+# FILL: 순정 내비는 시내 도로 대부분에서 제한속도를 주지 않는다(0). 헤드유닛의 다른 프로세스가 내비 위치와
+#   공공데이터(표준노드링크)로 제한속도를 찾아 `log -t dn8limit <값>`으로 1초마다 로그에 남기면, 이 스크립트는
+#   내비 값이 0일 때만 그 값을 쓴다. 값이 0이거나 30 미만이거나 FILL_MAX 초과이거나 FILL_AGE초보다 오래됐으면 쓰지 않는다
+#   (그 프로세스가 죽으면 몇 초 안에 지금과 같은 동작으로 돌아간다). 내비가 준 값은 바꾸지 않는다.
+#   FILL_MAX: 내비가 제한속도를 모르는 곳은 내비 도로 등급 0(이면·일반 시내 도로)뿐이었고(주행 기록 교차표),
+#   고속·도시고속·간선에서는 내비가 항상 값을 줬다. 그러니 내비가 모르는데 데이터가 70 이상을 주면
+#   옆이나 위의 고속 도로 링크에 잘못 붙은 것일 가능성이 높다. 그런 값은 버린다.
+#   파일을 읽지 않고 로그 줄로 받는 이유: 이 awk에서 파일 getline이 멈춘다는 보고가 있어 피했다.
 #
 # busybox 1.8.1 awk에서 돌게 썼다: gensub·strftime·systime·배열 길이·정규식 반복 횟수 {n}을 쓰지 않는다.
 
@@ -106,7 +119,9 @@ function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js) {
 
   if (safe_on && safe_type == 1) { pt = 22; pd = safe_dist }
 
-  rl = (road_limit > 0) ? road_limit : UNKNOWN_LIMIT
+  rl = UNKNOWN_LIMIT
+  if (road_limit > 0) rl = road_limit
+  else if (FILL && fill_v >= 30 && fill_v <= FILL_MAX && now - fill_t <= FILL_AGE) rl = fill_v
   rc = (link_class == 1) ? 1 : 5
 
   js = "{\"rgdata\":{\"nRoadLimitSpeed\":" rl ",\"roadcate\":" rc
@@ -132,6 +147,10 @@ BEGIN {
   if (ZONE_OFF == "") ZONE_OFF = 1
   if (DBGFILE == "") DBGFILE = "/dev/stderr"
   live = (MARK == "") ? 1 : 0
+  if (FILL == "") FILL = 1
+  if (FILL_AGE == "") FILL_AGE = 3
+  if (FILL_MAX == "") FILL_MAX = 60
+  FILL += 0; FILL_AGE += 0; FILL_MAX += 0; fill_v = 0; fill_t = 0
   SCHOOL_CAP += 0; SCHOOL_HOLD += 0; UNKNOWN_LIMIT += 0; HB += 0; STALE += 0; ZONE_OFF += 0
   speed = -1; link_class = 0; road_limit = 0
   cam_on = 0; safe_on = 0; zone = 0; zone_none_t = 0
@@ -190,6 +209,15 @@ index($0, "updateSLIFNaviInformation") > 0 {
   if (ms == 1 && te != 1) {
     # 지도상 도로 제한속도. 톨게이트 구간(tollExit 1)의 값과 단속 제한(mapSource 2)은 도로 제한으로 쓰지 않는다.
     if (sl != road_limit) { dbg("road limit " road_limit " -> " sl); road_limit = sl; mark() }
+  }
+}
+
+index($0, "dn8limit") > 0 {
+  i = index($0, "dn8limit:")
+  if (i > 0) {
+    v = substr($0, i + 9) + 0
+    if (v != fill_v) { dbg("fill limit " fill_v " -> " v); mark() }
+    fill_v = v; fill_t = now
   }
 }
 
