@@ -1,6 +1,7 @@
-# dn8-bridge v0.2 (2026-11-29): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.3 (2026-11-29): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #
-# 쓰는 법(차):  logcat -v threadtime -s ExSL ClusterService SystemService | busybox awk -f bridge.awk | busybox nc <콤마IP> 7712
+# 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
+#               logcat -v threadtime -s ExSL ClusterService SystemService dn8bridge | busybox awk -v MARK=$M -f bridge.awk | busybox nc <콤마IP> 7712
 # 시험(PC):     awk -v DEBUG=1 -f bridge.awk < 기록.log
 #
 # 범위(1단계): 가까운 거리 값만 쓴다. 거리 추적 없음.
@@ -22,8 +23,13 @@
 #   HB           보내는 최소 주기(초)                                         기본 1
 #   STALE        달리는 중 이 초 동안 갱신이 없으면 그 항목을 내림             기본 4
 #   ZONE_OFF     보호구역 "항목 없음"이 이 초 이어지면 구역을 벗어난 것으로 봄   기본 1
+#   MARK         이 문자열이 든 줄이 나올 때까지는 상태만 따라가고 보내지 않음(아래 설명)      기본 없음
 #   DEBUG        1이면 상태 변화를 DBGFILE에 덧붙여 적음
 #   DBGFILE      디버그 줄을 적을 파일                                         기본 /dev/stderr
+#
+# MARK: logcat은 시작할 때 버퍼에 남은 지난 줄부터 내보낸다. 그대로 두면 몇십 초 전의 카메라·방지턱이
+#   잠깐 다시 전송된다. 시작 직전에 `log -t dn8bridge <표시>`로 로그에 표시를 남기고 그 문자열을 MARK로 주면,
+#   표시 줄을 만나기 전까지는 상태만 갱신하고 전송하지 않는다(시계에 의존하지 않음).
 #
 # busybox 1.8.1 awk에서 돌게 썼다: gensub·strftime·systime·배열 길이·정규식 반복 횟수 {n}을 쓰지 않는다.
 
@@ -76,6 +82,7 @@ function safe_clear(why) {
 }
 
 function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js) {
+  if (!live) { last_emit = now; dirty = 0; return }
   sdi = -1; lim = 0; dist = 0; bt = -1; bs = 0; bd = 0; pt = -1; pd = 0
 
   if (cam_on) {
@@ -124,6 +131,7 @@ BEGIN {
   if (STALE == "") STALE = 4
   if (ZONE_OFF == "") ZONE_OFF = 1
   if (DBGFILE == "") DBGFILE = "/dev/stderr"
+  live = (MARK == "") ? 1 : 0
   SCHOOL_CAP += 0; SCHOOL_HOLD += 0; UNKNOWN_LIMIT += 0; HB += 0; STALE += 0; ZONE_OFF += 0
   speed = -1; link_class = 0; road_limit = 0
   cam_on = 0; safe_on = 0; zone = 0; zone_none_t = 0
@@ -134,6 +142,7 @@ BEGIN {
   # 시각: logcat -v time / threadtime 모두 둘째 칸이 "HH:MM:SS.mmm"
   if ($2 !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) next
   now = tsec($2); last_t = now
+  if (!live && index($0, MARK) > 0) { live = 1; dbg("mark seen: sending from here"); mark() }
 }
 
 index($0, "updateAlertMainSafeInfo") > 0 {
