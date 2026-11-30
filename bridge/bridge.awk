@@ -1,6 +1,7 @@
-# dn8-bridge v0.6.1 (2026-11-30): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.6.2 (2026-11-30): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #   v0.6: 도로 제한속도 조회(limit.awk v1)를 이 스크립트 안으로 합침. logcat 1개 -> awk 1개 -> nc 1개.
 #   v0.6.1: CPU 줄이기 2건(쓰지 않는 CoNA 줄을 맨 앞에서 버림, 링크 단위 범위 검사) + 도로 제한속도가 바뀔 때 RL_BURST번 보냄.
+#   v0.6.2: UDP 7706용 출력(WRAP=0) + 묶은 칸 파일(TLEVELS) 읽기.
 #
 # 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
 #               logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge \
@@ -15,7 +16,10 @@
 #   - CoNA [ENGINE][POS_15]                  : 내비의 지도 매칭 위치 -> 공공데이터 칸 파일에서 도로 제한속도 조회(아래 FILL)
 #   2km 앞 예고(PROLONG), 회전 안내, GreenZone은 이 판에서 읽지 않는다.
 #
-# 받는 쪽: carrot_man.py carrot_navi_tcp_server -> {"rgdata":{...}} -> carrot_serv.update().
+# 받는 쪽(둘 다 같은 carrot_serv.update()로 들어간다):
+#   - UDP 7706(WRAP=0): carrot_man.py carrot_man_thread -> 줄 하나 = 데이터그램 하나 = {...} 그대로 update()에.
+#     연결이 없어서, TCP에서 생기던 "죽은 옛 연결이 새 연결을 막는" 멈춤이 없다. 송신 프로그램이 한 줄을 한 데이터그램으로 보낸다.
+#   - TCP 7712(WRAP=1): carrot_man.py carrot_navi_tcp_server -> {"rgdata":{...}} -> update(). 한 번에 한 연결만 받는다.
 #   - "nRoadLimitSpeed" 키가 있어야 단속·회전 칸을 읽는다. 0을 보내면 당근이 30으로 바꾼다.
 #   - 패킷마다 모든 칸을 다시 보낸다(빠진 칸은 당근이 기본값으로 지움).
 #   - 약 8초 동안 패킷이 없으면 당근이 외부 내비 연결이 끊긴 것으로 본다 -> HB초마다 한 줄 보낸다.
@@ -34,6 +38,10 @@
 #   FILL         1이면 내비가 도로 제한속도를 모를 때 조회 값으로 채움(0 = 조회 자체를 안 함)   기본 1
 #   FILL_MAX     조회 값이 이보다 크면 쓰지 않음(아래 설명)                                  기본 60
 #   TILES        칸 파일 폴더(<TILES>/<int(경도*100)>/<int(위도*100)>.t). 비우면 조회 안 함    기본 없음
+#   TLEVELS      찾아볼 칸 크기(0.01도의 몇 배인지)를 큰 것부터. 묶은 칸은 <TILES>/<배수>/<x>/<y>.t      기본 "4 2 1"
+#                x = int(int(경도*100)/배수), y도 같음. 파일 안 좌표는 그 파일의 원점 기준. 묶은 칸이 없는 폴더에서는
+#                1배짜리(지금 배치)만 읽힌다. 내용이 적은 곳만 묶어 파일 수를 줄이려는 것(전국 6.4만 개 -> 약 1만 개).
+#   WRAP         1이면 {"rgdata":{...}}(TCP 7712용), 0이면 {...}만(UDP 7706용)                        기본 1
 #   STATFILE     있으면 1분마다 덮어씀: "run <MARK> secs <s> moving <s> filled <s> over60 <s> max <값>"
 #   LK_HOLD(3) LK_LOST(5) LK_STALE(3) MINSPD(1.5) RADIUS(20) HDGTOL(45) OVERLAP(limit|strict): 조회 규칙(아래)
 #   MARK         이 문자열이 든 줄이 나올 때까지는 상태만 따라가고 보내지 않음(아래 설명)      기본 없음
@@ -124,11 +132,17 @@ function bearing(dx, dy,   a) {
 function hdiff(a, b,   d) { d = absf(a - b); while (d >= 360) d -= 360; return d > 180 ? 360 - d : d }
 
 # 칸 파일 읽기: 줄 = "제한 표시 x1 y1 x2 y2 ..."(칸 원점에서 1e-5도 단위)
-function load_tile(ix, iy,   f, line, n, a, k, j, r) {
-  nl = 0; tix = ix; tiy = iy
-  f = TILES "/" ix "/" iy ".t"
-  r = (getline line < f)
-  if (r <= 0) { dbg("lk tile " ix "/" iy " none"); return }
+function load_tile(ix, iy,   f, line, n, a, k, j, r, li, L, px, py) {
+  # ix, iy는 0.01도 칸 번호. 큰 묶음부터 찾아 처음 열리는 파일을 쓴다(만드는 쪽이 한 곳에 파일 하나만 둔다).
+  nl = 0; r = 0
+  for (li = 1; li <= ntlev; li++) {
+    L = tlevs[li]; px = int(ix / L); py = int(iy / L)
+    f = (L == 1) ? TILES "/" px "/" py ".t" : TILES "/" L "/" px "/" py ".t"
+    r = (getline line < f)
+    if (r > 0) break
+  }
+  if (r <= 0) { tlev = 1; tix = ix; tiy = iy; dbg("lk tile " ix "/" iy " none"); return }
+  tlev = L; tix = px; tiy = py
   while (r > 0) {
     n = split(line, a, " ")
     if (n >= 6) {
@@ -146,12 +160,12 @@ function load_tile(ix, iy,   f, line, n, a, k, j, r) {
     r = (getline line < f)
   }
   close(f)
-  dbg("lk tile " ix "/" iy " links " nl)
+  dbg("lk tile " (tlev == 1 ? "" : tlev "/") tix "/" tiy " links " nl)
 }
 
 # 한 점 매칭: 돌려주는 값 = 제한(30~110) 또는 0(모름)
 function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, ay, bx, by, L, u, d, sh, best, bestd, bests, conflict, other) {
-  qx = (lon - tix / 100) * 100000; qy = (lat - tiy / 100) * 100000
+  qx = (lon - tix * tlev / 100) * 100000; qy = (lat - tiy * tlev / 100) * 100000
   kx = 1.11320 * cos(lat * 3.14159265 / 180); ky = 1.10574         # 1e-5도 → m
   R = RADIUS / ky + 2
   bestd = RADIUS + 1; bests = -1; conflict = 0
@@ -226,7 +240,7 @@ function lk_pos(   p, q, c, lon, lat, dx, dy, step, dt, spd, hd, ix, iy, mv) {
     } else {
       hd = bearing(dx, dy)
       ix = int(lon * 100); iy = int(lat * 100)
-      if (ix != tix || iy != tiy) load_tile(ix, iy)
+      if (int(ix / tlev) != tix || int(iy / tlev) != tiy) load_tile(ix, iy)
       mv = match_pt(lon, lat, hd)
       if (mv != lastv || last_why != lastwhy) { dbg("lk match " mv " " last_why); lastv = mv; lastwhy = last_why }
       on_fix(now, mv)
@@ -279,7 +293,7 @@ function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js, nrep) {
   else if (FILL && fill_v >= 30 && fill_v <= FILL_MAX) rl = fill_v
   rc = (link_class == 1) ? 1 : 5
 
-  js = "{\"rgdata\":{\"nRoadLimitSpeed\":" rl ",\"roadcate\":" rc
+  js = "{\"nRoadLimitSpeed\":" rl ",\"roadcate\":" rc
   js = js ",\"nSdiType\":" sdi ",\"nSdiSpeedLimit\":" lim ",\"nSdiDist\":" dist ",\"nSdiSection\":-1"
   js = js ",\"nSdiBlockType\":" bt ",\"nSdiBlockSpeed\":" bs ",\"nSdiBlockDist\":" bd
   js = js ",\"nSdiPlusType\":" pt ",\"nSdiPlusSpeedLimit\":0,\"nSdiPlusDist\":" pd
@@ -287,7 +301,8 @@ function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js, nrep) {
   js = js ",\"nTBTTurnType\":-1,\"nTBTDist\":0,\"nTBTTurnTypeNext\":-1,\"nTBTDistNext\":0"
   js = js ",\"nGoPosDist\":0,\"nGoPosTime\":0,\"szPosRoadName\":\"\""
   if (speed >= 0) js = js ",\"nPosSpeed\":" speed
-  js = js "}}"
+  js = js "}"
+  if (WRAP) js = "{\"rgdata\":" js "}"
   nrep = (RL_BURST > 1 && rl != rl_sent) ? RL_BURST : 1
   if (nrep > 1) dbg("road limit sent " rl_sent " -> " rl " x" nrep)
   rl_sent = rl
@@ -319,6 +334,11 @@ BEGIN {
   if (OVERLAP == "") OVERLAP = "limit"
   LK_HOLD += 0; LK_LOST += 0; LK_STALE += 0; MINSPD += 0; RADIUS += 0; HDGTOL += 0
   LK = (FILL && TILES != "") ? 1 : 0
+  if (TLEVELS == "") TLEVELS = "4 2 1"
+  ntlev = split(TLEVELS, tlevs, " "); for (i = 1; i <= ntlev; i++) tlevs[i] += 0
+  if (WRAP == "") WRAP = 1
+  WRAP += 0
+  tlev = 1
   tix = -1; tiy = -1; nl = 0; cur = 0; cand_v = 0; last_fix = -1000; last_match = -1000; have_prev = 0; lk_sec = -1
   over60 = 0; max60 = 0; stat_t = 0; nsec = 0; nmov = 0; nfill = 0; moving = 0
   SCHOOL_CAP += 0; SCHOOL_HOLD += 0; UNKNOWN_LIMIT += 0; HB += 0; STALE += 0; ZONE_OFF += 0
