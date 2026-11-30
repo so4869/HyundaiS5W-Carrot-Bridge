@@ -1,8 +1,9 @@
-# dn8-bridge v0.6.3r2 (2026-12-01): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.6.4 (2026-12-01): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #   v0.6: 도로 제한속도 조회(limit.awk v1)를 이 스크립트 안으로 합침. logcat 1개 -> awk 1개 -> nc 1개.
 #   v0.6.1: CPU 줄이기 2건(쓰지 않는 CoNA 줄을 맨 앞에서 버림, 링크 단위 범위 검사) + 도로 제한속도가 바뀔 때 RL_BURST번 보냄.
 #   v0.6.2: UDP 7706용 출력(WRAP=0) + 묶은 칸 파일(TLEVELS) 읽기.
 #   v0.6.3: 내비의 현재 차로 수 읽기 + 겹친 후보를 좁히는 규칙(CONFLICT, 기본은 꺼짐) + 겹침 기록(DEBUG).
+#   v0.6.4: 차로 수 규칙은 값을 유지하거나 낮출 때만 + 겹친 채로 값을 버려야 할 때 가장 낮은 후보 값으로 내림.
 #
 # 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
 #               logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge \
@@ -47,12 +48,19 @@
 #                legacy = 모름(v0.6.2까지와 같음). chain = 아래 순서로 후보를 좁혀, 남은 후보의 제한이 하나면 그 값:
 #                  1) 차가 링크 중간에 걸린 후보가 있으면 그것만 남긴다(가장 가까운 점이 링크 끝점인 후보는 뺀다.
 #                     정지선에 서 있으면 아직 앞 링크 위이고, 다음 링크는 시작점만 가깝다)
-#                  2) 내비의 현재 차로 수(CoNA [ENGINE][POS]의 Lane, 3초 안의 값)와 차로 수가 같은 후보가 있으면 그것만 남긴다
-#                  3) 그래도 값이 여럿이면 모름
+#                  2) 내비의 현재 차로 수(CoNA [ENGINE][POS]의 Lane, 3초 안의 값)와 차로 수가 같은 후보가 있으면 그것만 남긴다.
+#                     단, 그렇게 나온 값이 지금 쓰는 값보다 높으면(또는 쓰는 값이 없으면) 받아들이지 않는다.
+#                     내비의 차로 수가 실제와 다른 구간이 있어서, 이 규칙만으로 값을 올리면 틀리게 높은 값이 나왔다
+#                     (주행 11개 채점: 222초 중 12초). 올리는 것은 겹침 없는 보통 매칭에 맡긴다.
+#                  3) 그래도 값이 여럿이면 모름. 다만 그 상태가 이어져 쓰던 값을 버려야 할 때(LK_LOST초),
+#                     1)을 거치고 남은 후보 중 가장 낮은 제한이 쓰던 값 이하이면 0으로 버리는 대신 그 값으로 내린다.
+#                     내린 값은 겹친 후보에 그 값이 남아 있는 동안 유지한다. 0은 당근에 30으로 들어가므로,
+#                     이 규칙은 30을 "쓰던 값 이하의 후보 값"으로 바꿀 뿐 쓰던 값보다 높아지는 일은 없다.
 #                칸 파일 둘째 칸은 "겹침 표시 + 10 x 차로 수"로 읽는다(예: 30 = 3차로, 21 = 2차로·겹침 표시).
 #                차로 수가 없는 옛 칸 파일(0/1)에서는 2)가 걸리지 않는다.
 #                DEBUG=1이면 어느 설정에서든 겹칠 때마다 한 줄 적는다(좌표 없음):
-#                  "lk cf nl=<내비 차로|0> chain=<값>/<interior|lanes|none> c=<제한>/<거리 dm>/<차로>/<끝점 0|1>,..."
+#                  "lk cf nl=<내비 차로|0> chain=<값>/<interior|lanes|lanescap|none> c=<제한>/<거리 dm>/<차로>/<끝점 0|1>,..."
+#                  (lanescap = 차로 수로는 좁혀졌지만 값이 높아지는 쪽이라 받아들이지 않음)
 #   STATFILE     있으면 1분마다 덮어씀: "run <MARK> secs <s> moving <s> filled <s> over60 <s> max <값>"
 #   LK_HOLD(3) LK_LOST(5) LK_STALE(3) MINSPD(1.5) RADIUS(20) HDGTOL(45) OVERLAP(limit|strict): 조회 규칙(아래)
 #   MARK         이 문자열이 든 줄이 나올 때까지는 상태만 따라가고 보내지 않음(아래 설명)      기본 없음
@@ -179,7 +187,7 @@ function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, a
   qx = (lon - tix * tlev / 100) * 100000; qy = (lat - tiy * tlev / 100) * 100000
   kx = 1.11320 * cos(lat * 3.14159265 / 180); ky = 1.10574         # 1e-5도 → m
   R = RADIUS / ky + 2
-  bestd = RADIUS + 1; bests = -1; conflict = 0
+  bestd = RADIUS + 1; bests = -1; conflict = 0; cf_on = 0
   for (k = 1; k <= nl; k++) {
     # 링크 범위 밖이면 그 링크의 어떤 구간도 아래 구간 범위 검사를 통과하지 못한다(결과는 같고 계산만 줄어듦)
     if (bx0[k] - R > qx || bx1[k] + R < qx || by0[k] - R > qy || by1[k] + R < qy) continue
@@ -214,6 +222,7 @@ function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, a
       if (cv == 0) { last_why = "unknown-link"; return 0 }
       last_why = "ok-" chain_why; return cv
     }
+    if (CONFLICT == "chain") cf_on = 1
     last_why = "conflict-limit"; return 0
   }
   if (bests > 0 && llan[best] > 0 && navi_lanes > 0 && now - navi_lanes_t <= 3) { if (llan[best] == navi_lanes) nlan_ok++; else nlan_ne++ }
@@ -233,6 +242,9 @@ function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
   chain_why = "none"; v = 0
   # 1) 링크 중간에 걸린 후보만
   if (nI > 0) for (k in use) if (ce[k]) delete use[k]
+  for (k in cfv) delete cfv[k]
+  cf_low = 0
+  for (k in use) if (lspd[k] > 0) { cfv[lspd[k]] = 1; if (cf_low == 0 || lspd[k] < cf_low) cf_low = lspd[k] }
   same = 1; n = 0
   for (k in use) { if (n == 0) v = lspd[k]; else if (lspd[k] != v) same = 0; n++ }
   if (same && nI > 0) chain_why = "interior"
@@ -244,12 +256,13 @@ function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
       for (k in use) if (llan[k] != nlv) delete use[k]
       same = 1; n = 0
       for (k in use) { if (n == 0) v = lspd[k]; else if (lspd[k] != v) same = 0; n++ }
-      if (same) chain_why = "lanes"
+      if (same) chain_why = (cur > 0 && v <= cur) ? "lanes" : "lanescap"
     }
   }
   for (k in use) delete use[k]
   if (chain_why == "none") v = 0
   if (DEBUG) dbg("lk cf nl=" nlv " chain=" v "/" chain_why " c=" txt)
+  if (chain_why == "lanescap") { chain_why = "none"; v = 0 }
   return v
 }
 # 내비의 현재 차로 수(CoNA [ENGINE][POS] ... Lane : n). 지금까지 본 값은 1~5뿐이라 0이나 9 이상은 모름으로 친다.
@@ -267,14 +280,21 @@ function on_fix(t, v) {
   last_fix = t
   if (!valid(v)) {
     cand_v = 0
-    if (cur > 0 && t - last_match > LK_LOST) { dbg("lk drop " cur " (lost)"); cur = 0 }
+    # 내린 값이 겹친 후보에 아직 있으면 유지(cf_on은 CONFLICT=chain에서 풀리지 않은 겹침일 때만 1)
+    if (cur > 0 && dem && cf_on && (cur in cfv)) { last_match = t; return }
+    if (cur > 0 && t - last_match > LK_LOST) {
+      if (cf_on && cf_low > 0 && cf_low <= cur) {
+        dbg("lk demote " cur " -> " cf_low)
+        cur = cf_low; dem = 1; last_match = t; ndem++
+      } else { dbg("lk drop " cur " (lost)"); cur = 0; dem = 0 }
+    }
     return
   }
   last_match = t
-  if (v == cur) { cand_v = 0; return }
+  if (v == cur) { cand_v = 0; dem = 0; return }
   if (v != cand_v) { cand_v = v; cand_t = t; return }
   # 낮아짐(채택 값보다 작음)은 같은 값 두 표본이면 바로, 높아짐(모름에서 처음 포함)은 LK_HOLD초 (11-30)
-  if ((cur > 0 && v < cur) || t - cand_t >= LK_HOLD) { dbg("lk adopt " v " (was " cur ")"); cur = v; cand_v = 0 }
+  if ((cur > 0 && v < cur) || t - cand_t >= LK_HOLD) { dbg("lk adopt " v " (was " cur ")"); cur = v; cand_v = 0; dem = 0 }
 }
 function value_now(t) {
   if (t - last_fix > LK_STALE) return 0
@@ -319,7 +339,7 @@ function lk_tick(   s, fv, mv) {
   if (fv > 60) { over60++; if (fv > max60) max60 = fv }
   if (STATFILE != "" && s - stat_t >= 60) {
     stat_t = s
-    print "run " (MARK == "" ? "-" : MARK) " secs " nsec " moving " nmov " filled " nfill " over60 " over60 " max " max60 " lanes " nlan_ok " " nlan_ne > STATFILE; close(STATFILE)
+    print "run " (MARK == "" ? "-" : MARK) " secs " nsec " moving " nmov " filled " nfill " over60 " over60 " max " max60 " lanes " nlan_ok " " nlan_ne " dem " ndem > STATFILE; close(STATFILE)
   }
 }
 
@@ -400,6 +420,7 @@ BEGIN {
   WRAP += 0
   if (CONFLICT == "") CONFLICT = "legacy"
   navi_lanes = 0; navi_lanes_t = -1000; nlan_ok = 0; nlan_ne = 0; chain_why = "none"
+  cf_on = 0; cf_low = 0; dem = 0; ndem = 0
   tlev = 1
   tix = -1; tiy = -1; nl = 0; cur = 0; cand_v = 0; last_fix = -1000; last_match = -1000; have_prev = 0; lk_sec = -1
   over60 = 0; max60 = 0; stat_t = 0; nsec = 0; nmov = 0; nfill = 0; moving = 0
