@@ -1,7 +1,8 @@
-# dn8-bridge v0.6.2 (2026-11-30): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.6.3 (2026-12-01): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #   v0.6: 도로 제한속도 조회(limit.awk v1)를 이 스크립트 안으로 합침. logcat 1개 -> awk 1개 -> nc 1개.
 #   v0.6.1: CPU 줄이기 2건(쓰지 않는 CoNA 줄을 맨 앞에서 버림, 링크 단위 범위 검사) + 도로 제한속도가 바뀔 때 RL_BURST번 보냄.
 #   v0.6.2: UDP 7706용 출력(WRAP=0) + 묶은 칸 파일(TLEVELS) 읽기.
+#   v0.6.3: 내비의 현재 차로 수 읽기 + 겹친 후보를 좁히는 규칙(CONFLICT, 기본은 꺼짐) + 겹침 기록(DEBUG).
 #
 # 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
 #               logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge \
@@ -42,6 +43,16 @@
 #                x = int(int(경도*100)/배수), y도 같음. 파일 안 좌표는 그 파일의 원점 기준. 묶은 칸이 없는 폴더에서는
 #                1배짜리(지금 배치)만 읽힌다. 내용이 적은 곳만 묶어 파일 수를 줄이려는 것(전국 6.4만 개 -> 약 1만 개).
 #   WRAP         1이면 {"rgdata":{...}}(TCP 7712용), 0이면 {...}만(UDP 7706용)                        기본 1
+#   CONFLICT     같은 방향 RADIUS 안에 제한속도가 다른 링크가 겹칠 때의 처리                           기본 legacy
+#                legacy = 모름(v0.6.2까지와 같음). chain = 아래 순서로 후보를 좁혀, 남은 후보의 제한이 하나면 그 값:
+#                  1) 차가 링크 중간에 걸린 후보가 있으면 그것만 남긴다(가장 가까운 점이 링크 끝점인 후보는 뺀다.
+#                     정지선에 서 있으면 아직 앞 링크 위이고, 다음 링크는 시작점만 가깝다)
+#                  2) 내비의 현재 차로 수(CoNA [ENGINE][POS]의 Lane, 3초 안의 값)와 차로 수가 같은 후보가 있으면 그것만 남긴다
+#                  3) 그래도 값이 여럿이면 모름
+#                칸 파일 둘째 칸은 "겹침 표시 + 10 x 차로 수"로 읽는다(예: 30 = 3차로, 21 = 2차로·겹침 표시).
+#                차로 수가 없는 옛 칸 파일(0/1)에서는 2)가 걸리지 않는다.
+#                DEBUG=1이면 어느 설정에서든 겹칠 때마다 한 줄 적는다(좌표 없음):
+#                  "lk cf nl=<내비 차로|0> chain=<값>/<interior|lanes|none> c=<제한>/<거리 dm>/<차로>/<끝점 0|1>,..."
 #   STATFILE     있으면 1분마다 덮어씀: "run <MARK> secs <s> moving <s> filled <s> over60 <s> max <값>"
 #   LK_HOLD(3) LK_LOST(5) LK_STALE(3) MINSPD(1.5) RADIUS(20) HDGTOL(45) OVERLAP(limit|strict): 조회 규칙(아래)
 #   MARK         이 문자열이 든 줄이 나올 때까지는 상태만 따라가고 보내지 않음(아래 설명)      기본 없음
@@ -146,7 +157,7 @@ function load_tile(ix, iy,   f, line, n, a, k, j, r, li, L, px, py) {
   while (r > 0) {
     n = split(line, a, " ")
     if (n >= 6) {
-      nl++; lspd[nl] = a[1] + 0; lflag[nl] = a[2] + 0; lnp[nl] = int((n - 2) / 2)
+      nl++; lspd[nl] = a[1] + 0; lflag[nl] = (a[2] + 0) % 10; llan[nl] = int((a[2] + 0) / 10); lnp[nl] = int((n - 2) / 2)
       for (j = 1; j <= lnp[nl]; j++) {
         lx[nl, j] = a[1 + 2 * j] + 0; ly[nl, j] = a[2 + 2 * j] + 0
         # 링크 전체를 감싸는 범위(match_pt가 먼 링크를 통째로 건너뛰는 데 씀)
@@ -164,7 +175,7 @@ function load_tile(ix, iy,   f, line, n, a, k, j, r, li, L, px, py) {
 }
 
 # 한 점 매칭: 돌려주는 값 = 제한(30~110) 또는 0(모름)
-function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, ay, bx, by, L, u, d, sh, best, bestd, bests, conflict, other) {
+function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, ay, bx, by, L, u, d, sh, best, bestd, bests, conflict, other, cv) {
   qx = (lon - tix * tlev / 100) * 100000; qy = (lat - tiy * tlev / 100) * 100000
   kx = 1.11320 * cos(lat * 3.14159265 / 180); ky = 1.10574         # 1e-5도 → m
   R = RADIUS / ky + 2
@@ -185,6 +196,8 @@ function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, a
       if (L == 0) continue
       sh = bearing(ax, ay)
       if (hdiff(sh, hd) > HDGTOL) continue
+      # 후보별로 가장 가까운 구간의 거리와, 그 점이 링크의 끝점(첫 구간의 시작 또는 마지막 구간의 끝)인지
+      if (!(k in cand) || d < cd[k]) { cd[k] = d; ce[k] = ((j == 1 && u == 0) || (j == lnp[k] - 1 && u == 1)) ? 1 : 0 }
       cand[k] = 1
       if (d < bestd) { bestd = d; bests = lspd[k]; best = k }
     }
@@ -193,11 +206,58 @@ function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, a
   if (conflict && OVERLAP == "strict") { last_why = "overlap"; clear_cand(); return 0 }
   other = 0
   for (k = 1; k <= nl; k++) if ((k in cand) && k != best && lspd[k] > 0 && lspd[k] != bests) other = 1
+  if (other) {
+    cv = 0
+    if (CONFLICT == "chain" || DEBUG) cv = lk_chain()
+    clear_cand()
+    if (CONFLICT == "chain" && chain_why != "none") {
+      if (cv == 0) { last_why = "unknown-link"; return 0 }
+      last_why = "ok-" chain_why; return cv
+    }
+    last_why = "conflict-limit"; return 0
+  }
+  if (bests > 0 && llan[best] > 0 && navi_lanes > 0 && now - navi_lanes_t <= 3) { if (llan[best] == navi_lanes) nlan_ok++; else nlan_ne++ }
   clear_cand()
-  if (other) { last_why = "conflict-limit"; return 0 }
   if (bests == 0) { last_why = "unknown-link"; return 0 }
   last_why = "ok " int(bestd + 0.5) "m"
   return bests
+}
+# 겹친 후보 좁히기. 돌려주는 값 = 남은 후보가 뜻을 같이한 제한(0 = 제한을 모르는 링크), chain_why = interior | lanes | none
+function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
+  nlv = (navi_lanes > 0 && now - navi_lanes_t <= 3) ? navi_lanes : 0
+  nI = 0; txt = ""
+  for (k = 1; k <= nl; k++) if (k in cand) {
+    use[k] = 1; if (!ce[k]) nI++
+    if (DEBUG) txt = txt (txt == "" ? "" : ",") lspd[k] "/" int(cd[k] * 10 + 0.5) "/" llan[k] "/" ce[k]
+  }
+  chain_why = "none"; v = 0
+  # 1) 링크 중간에 걸린 후보만
+  if (nI > 0) for (k in use) if (ce[k]) delete use[k]
+  same = 1; n = 0
+  for (k in use) { if (n == 0) v = lspd[k]; else if (lspd[k] != v) same = 0; n++ }
+  if (same && nI > 0) chain_why = "interior"
+  else if (nlv > 0) {
+    # 2) 내비 차로 수와 같은 후보만
+    nJ = 0
+    for (k in use) if (llan[k] == nlv) nJ++
+    if (nJ > 0) {
+      for (k in use) if (llan[k] != nlv) delete use[k]
+      same = 1; n = 0
+      for (k in use) { if (n == 0) v = lspd[k]; else if (lspd[k] != v) same = 0; n++ }
+      if (same) chain_why = "lanes"
+    }
+  }
+  for (k in use) delete use[k]
+  if (chain_why == "none") v = 0
+  if (DEBUG) dbg("lk cf nl=" nlv " chain=" v "/" chain_why " c=" txt)
+  return v
+}
+# 내비의 현재 차로 수(CoNA [ENGINE][POS] ... Lane : n). 지금까지 본 값은 1~5뿐이라 0이나 9 이상은 모름으로 친다.
+function lk_lane(   i, v) {
+  i = index($0, "Lane : ")
+  if (i == 0) return
+  v = substr($0, i + 7) + 0
+  if (v >= 1 && v <= 8) { navi_lanes = v; navi_lanes_t = now } else navi_lanes = 0
 }
 function clear_cand(   k) { for (k in cand) delete cand[k] }
 
@@ -259,7 +319,7 @@ function lk_tick(   s, fv, mv) {
   if (fv > 60) { over60++; if (fv > max60) max60 = fv }
   if (STATFILE != "" && s - stat_t >= 60) {
     stat_t = s
-    print "run " (MARK == "" ? "-" : MARK) " secs " nsec " moving " nmov " filled " nfill " over60 " over60 " max " max60 > STATFILE; close(STATFILE)
+    print "run " (MARK == "" ? "-" : MARK) " secs " nsec " moving " nmov " filled " nfill " over60 " over60 " max " max60 " lanes " nlan_ok " " nlan_ne > STATFILE; close(STATFILE)
   }
 }
 
@@ -338,6 +398,8 @@ BEGIN {
   ntlev = split(TLEVELS, tlevs, " "); for (i = 1; i <= ntlev; i++) tlevs[i] += 0
   if (WRAP == "") WRAP = 1
   WRAP += 0
+  if (CONFLICT == "") CONFLICT = "legacy"
+  navi_lanes = 0; navi_lanes_t = -1000; nlan_ok = 0; nlan_ne = 0; chain_why = "none"
   tlev = 1
   tix = -1; tiy = -1; nl = 0; cur = 0; cand_v = 0; last_fix = -1000; last_match = -1000; have_prev = 0; lk_sec = -1
   over60 = 0; max60 = 0; stat_t = 0; nsec = 0; nmov = 0; nfill = 0; moving = 0
@@ -355,7 +417,7 @@ BEGIN {
   cona = ($6 == "CoNA" || substr($3, 2, 5) == "/CoNA")
   if (cona) {
     ck = substr($2, 1, 8) (substr($2, 10, 1) < "5" ? "a" : "b")
-    if (ck == cona_k && index($0, "[POS_15]") == 0) next
+    if (ck == cona_k && index($0, "[ENGINE][POS") == 0) next
     cona_k = ck
   }
   if ($2 !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) next
@@ -365,7 +427,10 @@ BEGIN {
 
 # 표시 줄 전의 위치는 쓰지 않는다(버퍼에 남은 지난 위치로 칸 파일을 읽지 않게)
 cona {
-  if (LK && live && index($0, "[POS_15]") > 0) lk_pos()
+  if (LK && live) {
+    if (index($0, "[POS_15]") > 0) lk_pos()
+    else if (index($0, "[ENGINE][POS]") > 0) lk_lane()     # 같은 주기에서 POS_15보다 약 0.06초 먼저 온다
+  }
 }
 
 !cona && index($0, "updateAlertMainSafeInfo") > 0 {
