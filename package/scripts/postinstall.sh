@@ -13,6 +13,7 @@ F=/data/nemesis/dn8/config
 grep -q '^fill=' $F || echo 'fill=1             # 1이면 내비가 제한속도를 모를 때 공공데이터 값으로 채움(0 = 끔)' >> $F
 grep -q '^fill_max=' $F || echo 'fill_max=60        # 채우는 값의 상한(넘으면 안 씀). 0 = 상한 없음' >> $F
 grep -q '^hub=' $F || echo 'hub=1              # 1이면 부팅마다 커널의 허브 거부를 메모리에서 풀어 허브를 쓸 수 있게 함(0 = 끔, 동글은 헤드유닛에 바로)' >> $F
-chmod 755 /data/nemesis/apps/dn8.bridge/svc/*.sh /data/nemesis/apps/dn8.bridge/bin/*.sh 2>/dev/null
+grep -q '^comma_kick=' $F || echo 'comma_kick=1       # 1이면 당근에 붙기 전에 콤마가 붙들고 있는 이 헤드유닛의 옛 7712 연결을 끊음(Carrot Web 터미널)' >> $F
+chmod 755 /data/nemesis/apps/dn8.bridge/svc/*.sh /data/nemesis/apps/dn8.bridge/bin/*.sh /data/nemesis/apps/dn8.bridge/bin/commakick 2>/dev/null
 rm -f /dev/.dn8-updating /data/nemesis/dn8.updating
 exit 0

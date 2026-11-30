@@ -252,6 +252,20 @@ pipe_start() {
   echo "$! $(bootid)" > $C/pipe.pid
   PSTART=$(up)
 }
+# 당근은 7712 연결을 한 번에 하나만 받고, 받은 연결에서 줄을 기다린다(readline). 헤드유닛만 재부팅되고 콤마는 켜져 있으면
+# 옛 연결은 끊겼다는 신호(FIN/RST)를 못 받아 당근이 약 2시간(기본 keepalive) 그 연결을 붙들고, 새 연결은 줄만 선다(11-30 차에서 두 번).
+# 그래서 새로 붙기 전에, 콤마가 들고 있는 "이 헤드유닛 IP에서 온 7712 연결"을 모두 끊는다(11-30 결정):
+# bin/commakick이 Carrot Web 터미널(콤마:7000 /ws/terminal_pty)에 붙어 `sudo -n ss -K dst <우리 IP> sport = :7712`를 친다.
+# 그 터미널은 브라우저와 같은 셸 하나를 같이 쓰므로, 다른 사람이 붙어 있지 않고(clients 1) 셸이 프롬프트에서 쉬고 있을 때만 친다.
+# 아니면 아무것도 안 치고 넘어간다(그 경우 막히면 예전처럼 원격으로 푼다). 끄기: 설정 comma_kick=0.
+comma_kick() {
+  [ "$COMMA_KICK" = 1 ] || return 0
+  [ -x $P/bin/commakick ] || return 0
+  _k=$($P/bin/commakick $CM 7000 $IP 2>&1); _rc=$?
+  blog "comma kick: $_k (rc $_rc)"
+  [ $_rc = 0 ] && case "$_k" in "killed 0") ;; *) state_set kicked "$(up) $_k" ;; esac
+  return 0
+}
 # logcat·awk가 죽어도 nc는 소켓을 붙든 채 남는다(차에서 11-30 확인) → logcat도 같이 본다
 pipe_alive() { pidfile_alive $C/pipe.pid nc && pidfile_alive $C/bl.pid logcat; }
 
@@ -416,6 +430,7 @@ while :; do
       [ -z "$CM" ] && continue
     fi
     $BB rm -f $C/sent $C/bridge_awk.rc
+    comma_kick
     pipe_start
     say "bridge running -> $CM:7712" running
     toast_once running "브리지 전송 시작 → 콤마 $CM"
