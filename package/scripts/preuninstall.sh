@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 패키지를 지울 때: 우리 프로세스 정리, 드라이버 내리기 시도, usbfs 가드 폴더·상태 폴더(공공데이터 칸 파일 tiles 포함) 삭제. 핫스팟 정보(/data/nemesis/wifi)는 남긴다.
+# 패키지를 지울 때: 우리 프로세스 정리, 드라이버 내리기 시도, usbfs 가드 폴더·상태 폴더(/data/nemesis/dn8, 그 안의 공공데이터 칸 파일 tiles 포함) 삭제. 설정 tiles=가 다른 곳(USB 메모리 등)을 가리키면 그 폴더는 건드리지 않는다. 핫스팟 정보(/data/nemesis/wifi)는 남긴다.
 export PATH=/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin
 BB=/system/bin/busybox
 C=/data/nemesis/dn8

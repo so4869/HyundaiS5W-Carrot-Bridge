@@ -11,9 +11,15 @@ debug=0            # 1이면 브리지 상태 변화를 /data/nemesis/dn8/bridge
 EOC
 F=/data/nemesis/dn8/config
 grep -q '^fill=' $F || echo 'fill=1             # 1이면 내비가 제한속도를 모를 때 공공데이터 값으로 채움(0 = 끔)' >> $F
+grep -q '^tiles=' $F || echo 'tiles=/data/nemesis/dn8/tiles   # 공공데이터 칸 파일 폴더(허브·USB 메모리로 옮기면 그 경로). 없거나 못 읽으면 모름(0)' >> $F
 grep -q '^fill_max=' $F || echo 'fill_max=60        # 채우는 값의 상한(넘으면 안 씀). 0 = 상한 없음' >> $F
 grep -q '^hub=' $F || echo 'hub=1              # 1이면 부팅마다 커널의 허브 거부를 메모리에서 풀어 허브를 쓸 수 있게 함(0 = 끔, 동글은 헤드유닛에 바로)' >> $F
-grep -q '^comma_kick=' $F || echo 'comma_kick=1       # 1이면 당근에 붙기 전에 콤마가 붙들고 있는 이 헤드유닛의 옛 7712 연결을 끊음(Carrot Web 터미널)' >> $F
-chmod 755 /data/nemesis/apps/dn8.bridge/svc/*.sh /data/nemesis/apps/dn8.bridge/bin/*.sh /data/nemesis/apps/dn8.bridge/bin/commakick 2>/dev/null
+# 0.2.7~0.2.8의 comma_kick(TCP 7712용)은 UDP로 옮기며 없어짐: 설정 줄도 지운다
+sed -i '/^comma_kick=/d' $F 2>/dev/null || /system/bin/busybox sed -i '/^comma_kick=/d' $F
+chmod 755 /data/nemesis/apps/dn8.bridge/svc/*.sh /data/nemesis/apps/dn8.bridge/bin/*.sh /data/nemesis/apps/dn8.bridge/bin/udpsend 2>/dev/null
+# 0.2.x 때 시험으로 돌린 v0.6.1 그림자 실행은 0.3.0과 함께 끝낸다(E4): 프로세스와 파일(/data/local/tmp/dn8shadow) 정리
+if [ -f /data/local/tmp/dn8shadow/pid ]; then kill $(cat /data/local/tmp/dn8shadow/pid) 2>/dev/null; fi
+for _p in $(/system/bin/busybox grep -s -l "dn8[s]hadow" /proc/[0-9]*/cmdline 2>/dev/null | /system/bin/busybox cut -d/ -f3); do kill $_p 2>/dev/null; done
+rm -rf /data/local/tmp/dn8shadow
 rm -f /dev/.dn8-updating /data/nemesis/dn8.updating
 exit 0

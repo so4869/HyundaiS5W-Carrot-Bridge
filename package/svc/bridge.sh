@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# dn8.bridge / bridge 서비스: 동글 → 폰 핫스팟 → IP → 콤마 찾기 → 브리지(순정 내비 logcat → 콤마 7712).
+# dn8.bridge / bridge 서비스: 동글 → 폰 핫스팟 → IP → 브리지(순정 내비 logcat → 콤마 당근 UDP 7706).
+# 0.3.0: 보내기를 TCP 7712(nc)에서 UDP 7706(bin/udpsend)으로. 콤마는 당근이 보내는 상태(UDP 7705)로 찾고, 받는지도 그걸로 안다.
 # NEMESIS mode=restart 로 돈다. 5번 연달아 죽으면 꺼지므로 기다릴 일은 모두 안에서 sleep 으로 처리하고 끝나지 않는다.
 . /data/nemesis/apps/dn8.bridge/lib/common.sh
 
@@ -205,69 +206,80 @@ link_start() {
   return 0
 }
 
-# ---------- 콤마 찾기 ----------
-hex4() { echo $1 | $BB awk -F. '{ printf "%02X%02X%02X%02X", $4, $3, $2, $1 }'; }
-port_open() {   # busybox nc는 입력이 끝나면 바로 끊으니 3초 열어 둔다. 맺어졌던 흔적(02 SYN_SENT 아닌 상태)이면 열림
-  ( sleep 3 | $BB nc $1 $2 > /dev/null 2>&1 ) &
-  sleep 2
-  _ph=$(echo $2 | $BB awk '{ printf "%04X", $1 }')
-  $BB grep -i " $(hex4 $1):$_ph 0[134568] " /proc/net/tcp > /dev/null
-}
-alive() { ping -c 1 -w 2 $1 > /dev/null 2>&1; }
-find_comma() {
-  CM=
-  if [ "$COMMA_IP" != auto ]; then alive $COMMA_IP && { CM=$COMMA_IP; return 0; }; return 1; fi
-  _s=$($BB cat $C/comma.ip 2>/dev/null)
-  [ -n "$_s" ] && alive $_s && port_open $_s 7712 && { CM=$_s; return 0; }
-  _net=${IP%.*}; _i=1
-  while [ $_i -le 254 ]; do
-    [ "$_net.$_i" != "$IP" ] && { ping -c 1 -w 1 $_net.$_i > /dev/null 2>&1 & }
-    [ $((_i % 32)) = 0 ] && sleep 1
-    _i=$((_i+1))
-  done
-  sleep 3
-  for _c in $($BB awk -v n="$_net." 'NR > 1 && index($1, n) == 1 && $3 == "0x2" && $6 == "wlan0" { print $1 }' /proc/net/arp); do
-    [ "$_c" = "$R" ] && continue
-    port_open $_c 7712 && { CM=$_c; echo $CM > $C/comma.ip; return 0; }
-  done
-  return 1
+# ---------- 콤마 ----------
+# UDP라 연결이 없다 → 당근이 죽은 옛 연결을 붙들고 새 연결을 안 읽는 일(TCP 7712, 11-30 차에서 두 번)이 없다.
+# 콤마를 미리 찾지 않는다. udpsend가 7705에서 당근의 상태 메시지("Carrot2"가 든 데이터그램)를 듣고
+#   - 그 출발지를 콤마로 삼는다(auto). 처음엔 지난번 주소(comma.ip)로 바로 보낸다(auto:<주소>).
+#   - 받는 개수로 당근이 우리 것을 받는지 안다: 받는 동안 당근은 0.2초마다 우리에게 직접(유니캐스트), 아니면 1초마다 방송.
+# udpsend 상태 파일(5초마다, /dev = 메모리라 플래시에 안 씀):
+#   "sent N errors N toolong N partial N last_errno N up S peer <ip|none> dest <ip|none> rx N rx5 N rx_age S other N nodest N"
+# 판정: rx5 >= 15 → taking(받는 중), 1..14 → seen(보이나 우리 것은 안 받음), 15초 넘게 0 → silent(fault=comma-silent).
+#   한 번도 못 봤으면 udpsend 시작 뒤 60초까지는 silent로 치지 않는다(시동 직후 콤마가 늦게 켜짐). taking·seen이 되면 그 fault를 지운다.
+#   알림은 taking으로 바뀔 때만, 5분에 한 번까지(E3). silent는 알림 없이 상태와 로그만.
+#   silent여도 파이프는 다시 띄우지 않는다(UDP는 다시 붙을 것이 없음): 계속 보내며 상태만 알린다.
+# 알려진 한계(받아들임): 같은 핫스팟의 다른 기기가 7705로 "Carrot2"를 보내면, 진짜 콤마가 3초 넘게 조용할 때 그쪽으로 바뀔 수 있다.
+#   핫스팟은 사용자 것이고 보내는 내용에 위치는 없다.
+US=/dev/.dn8-udp.state
+CSTATE=
+comma_watch() {
+  [ -s $US ] || return 0
+  set -- $($BB cat $US 2>/dev/null)
+  [ "${13}" = peer ] && [ "${19}" = rx5 ] && [ "${21}" = rx_age ] || return 0
+  _peer=${14}; _rx5=${20}; _age=${22}; _up=${12}
+  if [ "$_peer" != none ] && [ "$_peer" != "$CM" ]; then
+    CM=$_peer; state_set comma $CM; blog "comma $CM (from its status on 7705)"
+    [ "$COMMA_IP" = auto ] && [ "$($BB cat $C/comma.ip 2>/dev/null)" != "$CM" ] && echo $CM > $C/comma.ip
+  fi
+  if [ "$_rx5" -ge 15 ]; then _cs=taking
+  elif [ "$_rx5" -ge 1 ]; then _cs=seen
+  elif [ "$_age" -ge 15 ] || { [ "$_age" = -1 ] && [ "$_up" -ge 60 ]; }; then _cs=silent
+  else _cs=$CSTATE; fi
+  [ "$_cs" = "$CSTATE" ] && return 0
+  CSTATE=$_cs; state_set comma_state $_cs
+  case $_cs in
+    taking) blog "comma $CM is taking our data (status $_rx5 per 5 s)"
+            $BB grep -q '^fault=comma-silent$' $C/state && state_set fault ""
+            toast_once running "브리지 전송 중 → 콤마 $CM" ;;
+    seen)   blog "comma ${CM:-?} seen but not taking our data (status $_rx5 per 5 s)"
+            $BB grep -q '^fault=comma-silent$' $C/state && state_set fault "" ;;
+    silent) if [ "$_age" = -1 ]; then blog "comma silent (no status yet, ${_up}s after start); still sending"
+            else blog "comma silent (no status for ${_age}s); still sending"; fi
+            state_set fault comma-silent ;;
+  esac
 }
 
 # ---------- 브리지 파이프 ----------
 pipe_stop() {
   pidfile_kill $C/bl.pid logcat
   sleep 1
-  pidfile_kill $C/pipe.pid nc
+  pidfile_kill $C/pipe.pid udpsend
 }
 pipe_start() {
   MK=dn8mark-$$-$(up); /system/bin/log -t dn8bridge $MK
   _dbg=; [ "$DEBUG" = 1 ] && _dbg="-v DEBUG=1 -v DBGFILE=$C/bridge_dbg.txt"
-  # 공공데이터 채움(limit 서비스의 dn8limit 줄): fill=0이면 끔, fill_max=0이면 상한 없음(110까지)
+  # 공공데이터 채움(v0.6.1부터 브리지 awk 안에서 조회): fill=0이면 조회 안 함, fill_max=0이면 상한 없음(110까지), tiles=칸 폴더
   _fm=$FILL_MAX; [ "$_fm" = 0 ] && _fm=110
-  # 보낸 줄은 저장하지 않고 개수만 센다(60줄마다 상태 파일)
-  ( logcat -v threadtime -s ExSL ClusterService SystemService dn8bridge dn8limit 2>/dev/null & echo "$! $(bootid)" > $C/bl.pid; wait ) \
-    | { $BB awk -v MARK=$MK -v SCHOOL_CAP=$SCHOOL_CAP -v UNKNOWN_LIMIT=$UNKNOWN_LIMIT -v FILL=$FILL -v FILL_MAX=$_fm $_dbg -f $AWK; echo "$? $(up)" > $C/bridge_awk.rc; } \
-    | $BB awk -v F=$C/sent '{ print; fflush(); n++; if (n % 60 == 0) { print n > F; close(F) } }' \
-    | $BB nc $CM 7712 > /dev/null 2>&1 &
+  # 지난 실행의 조회 통계를 기록에 덧붙인다(실행마다 날짜를 붙여)
+  [ -s $C/limit_stat ] && { echo "$($BB date '+%m-%d %H:%M') $($BB cat $C/limit_stat)" >> $C/limit_stat.log; rm -f $C/limit_stat; }
+  # 받는 곳: 설정에 콤마 주소가 있으면 그 주소, 아니면 auto(지난번 주소가 있으면 auto:<주소>로 바로 보내기 시작)
+  if [ "$COMMA_IP" != auto ]; then UDEST=$COMMA_IP
+  else _s=$($BB cat $C/comma.ip 2>/dev/null); if [ -n "$_s" ]; then UDEST=auto:$_s; else UDEST=auto; fi; fi
+  # 보낸 줄은 저장하지 않는다. 개수는 udpsend 상태 파일(sent)에. WRAP=0 = UDP 7706용(껍데기 {"rgdata":...} 없이 한 줄 = 한 데이터그램)
+  $BB rm -f $US
+  ( logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge 2>/dev/null & echo "$! $(bootid)" > $C/bl.pid; wait ) \
+    | { $BB awk -v MARK=$MK -v WRAP=0 -v SCHOOL_CAP=$SCHOOL_CAP -v UNKNOWN_LIMIT=$UNKNOWN_LIMIT -v FILL=$FILL -v FILL_MAX=$_fm -v TILES=$TILES -v STATFILE=$C/limit_stat $_dbg -f $AWK; echo "$? $(up)" > $C/bridge_awk.rc; } \
+    | $P/bin/udpsend $UDEST 7706 $US 7705 > /dev/null 2>&1 &
   echo "$! $(bootid)" > $C/pipe.pid
+  CSTATE=
   PSTART=$(up)
 }
-# 당근은 7712 연결을 한 번에 하나만 받고, 받은 연결에서 줄을 기다린다(readline). 헤드유닛만 재부팅되고 콤마는 켜져 있으면
-# 옛 연결은 끊겼다는 신호(FIN/RST)를 못 받아 당근이 약 2시간(기본 keepalive) 그 연결을 붙들고, 새 연결은 줄만 선다(11-30 차에서 두 번).
-# 그래서 새로 붙기 전에, 콤마가 들고 있는 "이 헤드유닛 IP에서 온 7712 연결"을 모두 끊는다(11-30 결정):
-# bin/commakick이 Carrot Web 터미널(콤마:7000 /ws/terminal_pty)에 붙어 `sudo -n ss -K dst <우리 IP> sport = :7712`를 친다.
-# 그 터미널은 브라우저와 같은 셸 하나를 같이 쓰므로, 다른 사람이 붙어 있지 않고(clients 1) 셸이 프롬프트에서 쉬고 있을 때만 친다.
-# 아니면 아무것도 안 치고 넘어간다(그 경우 막히면 예전처럼 원격으로 푼다). 끄기: 설정 comma_kick=0.
-comma_kick() {
-  [ "$COMMA_KICK" = 1 ] || return 0
-  [ -x $P/bin/commakick ] || return 0
-  _k=$($P/bin/commakick $CM 7000 $IP 2>&1); _rc=$?
-  blog "comma kick: $_k (rc $_rc)"
-  [ $_rc = 0 ] && case "$_k" in "killed 0") ;; *) state_set kicked "$(up) $_k" ;; esac
-  return 0
+# 살아 있음 = udpsend(파이프 끝)·logcat·브리지 awk가 모두 있음. awk는 명령줄의 MARK로 찾는다
+# ([d]로 써서 찾는 grep 자신은 안 걸리게, -s 필수: 훑는 사이 사라진 프로세스가 있으면 rc=2). 콤마가 조용한 것(silent)은 다시 띄울 이유가 아니다.
+pipe_alive() {
+  pidfile_alive $C/pipe.pid udpsend && pidfile_alive $C/bl.pid logcat || return 1
+  [ -z "$MK" ] && return 0
+  [ -n "$($BB grep -s -l "MARK=[d]${MK#d}" /proc/[0-9]*/cmdline 2>/dev/null)" ]
 }
-# logcat·awk가 죽어도 nc는 소켓을 붙든 채 남는다(차에서 11-30 확인) → logcat도 같이 본다
-pipe_alive() { pidfile_alive $C/pipe.pid nc && pidfile_alive $C/bl.pid logcat; }
 
 # ---------- 허브 허용 (11-30 결정) ----------
 # 순정 커널은 바깥 허브를 모두 거부한다(hub_probe: hdev->level == 1이면 "hub nested too deep", -E2BIG).
@@ -332,10 +344,21 @@ hub_bind() {
 # ---------- 본 순서 ----------
 # R1(11-30): 맨 먼저 usbfs 가드. 부팅 때 꽂혀 있던 동글에 순정 USB 서비스가 AOA를 보내기 전에 막는다(부팅 완료를 기다리기 전).
 # 버스가 아직 없으면 세워질 때까지 1초마다 다시(C1). 드라이버는 가드가 선 뒤에만 올린다(ensure_driver도 확인).
-_g0=$(up); until usbfs_guard; do sleep 1; [ $(( $(up) - _g0 )) = 60 ] && blog "usbfs guard: external bus not found for 60 s, still trying"; done
+_g0=$(up); _gf=0
+until usbfs_guard; do
+  sleep 1
+  [ $_gf = 0 ] && [ $(( $(up) - _g0 )) -ge 60 ] && { _gf=1; state_set fault guard-not-armed; blog "FAULT: usbfs guard not armed after 60 s (external bus not found), still trying; no driver until it is"; }
+done
+[ $_gf = 1 ] && $BB grep -q '^fault=guard-not-armed$' $C/state && state_set fault ""
 state_set guard_armed_uptime $(up); blog "usbfs guard armed at uptime $(up)"
 state_set replugs 0; state_set bound_uptime ""; RPN=0; BOUND=
 replug_guard_check
+# 0.2.x의 따로 돌던 조회(limit 서비스)가 남아 있으면 끈다(0.3.0부터 브리지 awk 안에서 조회).
+# 매니페스트에서 빠진 서비스를 NEMESIS가 안 끄면 limit.sh 고리가 조회를 다시 띄우므로 고리부터 끈다(명령줄로 찾음).
+for _p in $($BB grep -s -l "dn8.bridge/svc/[l]imit.sh" /proc/[0-9]*/cmdline 2>/dev/null | $BB cut -d/ -f3); do
+  [ "$_p" != $$ ] && kill $_p 2>/dev/null && blog "killed leftover limit service pid $_p"
+done
+pidfile_kill $C/lk.pid logcat
 # 허브 허용은 가드가 선 뒤, 부팅 완료를 기다리기 전(허브 뒤 동글이 일찍 잡히게). 동글 드라이버(insmod)는 그 뒤 원래대로.
 cfg_load; hub_patch
 boot_wait
@@ -362,7 +385,8 @@ while :; do
   if ! ensure_driver; then say "driver not loaded -> waiting" no-driver; sleep 60; continue; fi
   if [ ! -e /sys/class/net/wlan0 ]; then
     # 동글이 빠짐: 우리 프로세스 정리(가드·드라이버는 그대로), 다시 꽂히면 처음부터 접속
-    [ -n "$IFX" ] && { pipe_stop; wpa_stop; dh_stop; IFX=; IP=; CM=; PSTART=; blog "dongle gone"; }
+    # UDP 파이프는 그대로 둔다(F1): 0.0.0.0에 묶인 소켓이라 다시 만들 것이 없고, 링크가 없는 동안은 보내기 오류로 세기만 한다
+    [ -n "$IFX" ] && { wpa_stop; dh_stop; IFX=; IP=; blog "dongle gone (bridge pipe keeps running)"; }
     say "waiting for the dongle" no-dongle; state_set ip ""
     # 꽂혀 있는데 안 붙었으면: 10초, 30초, 60초 기다려 보고 소프트웨어로 뺐다 꽂기(R3, 부팅당 3번)
     if _ud=$(dongle_unbound); then
@@ -384,14 +408,12 @@ while :; do
   # 동글이 있음: 처음이거나 다시 꽂혔으면 접속부터
   [ -z "$BOUND" ] && { BOUND=$(up); enum_note; state_set bound_uptime $BOUND; blog "wlan0 up at uptime $BOUND (replugs $RPN)"; }
   if [ "$(ifx)" != "$IFX" ] || ! pidfile_alive $C/wpa.pid wpa_supplicant; then
-    pipe_stop
     say "dongle present (ifindex $(ifx)) -> joining hotspot" joining
     link_start || { sleep 60; IFX=; continue; }
   fi
   # wlan0이 뜬 뒤 60초 버티면 연속 실패 표시를 지운다
   [ -f $C/insmod.trying ] && [ $(( $(up) - ${LK:-0} )) -ge 60 ] && $BB grep -qv '^skip' $C/insmod.trying && $BB rm -f $C/insmod.trying
   if [ "$(oper)" != up ]; then
-    pipe_stop
     say "hotspot not joined" not-joined; state_set ip ""
     # 연결 중이 아닐 때만 다시 검색을 건다(60초 간격, HUP과 down/up 번갈아)
     if [ $(( $(up) - ${LK:-0} )) -ge 60 ]; then LK=$(up); KN=$(( ${KN:-0} + 1 )); [ $((KN % 2)) = 1 ] && kick hup || kick updown; fi
@@ -405,36 +427,27 @@ while :; do
     _t=0; while [ $_t -lt 20 ] && [ ! -s $W/lease ]; do sleep 1; _t=$((_t+1)); done
   fi
   dh_events
-  if [ ! -s $W/lease ]; then [ -n "$IP" ] && { pipe_stop; IP=; CM=; PSTART=; }; say "joined, waiting for IP" no-ip; state_set ip ""; sleep 5; continue; fi
+  if [ ! -s $W/lease ]; then IP=; say "joined, waiting for IP" no-ip; state_set ip ""; sleep 5; continue; fi
   set -- $($BB cat $W/lease)
   if [ "$1" != "$IP" ]; then
-    pipe_stop; IP=$1; R=$2; CM=
+    IP=$1; R=$2
     blog "ip $IP (router $R)"; state_set ip $IP
     sleep 10; v6off
   fi
-  # 콤마
-  if [ -z "$CM" ]; then
-    if find_comma; then blog "comma $CM"; state_set comma $CM; toast_once comma "콤마 연결 준비: $CM"
-    else say "comma not found (port 7712)" no-comma; state_set comma ""; sleep 30; continue; fi
-  fi
-  # 브리지
+  # 브리지(UDP 7706): 콤마를 먼저 찾지 않는다(udpsend가 7705에서 찾는다)
   if ! pipe_alive; then
-    pipe_stop   # 남은 쪽(nc 또는 logcat) 정리: 당근 7712는 한 번에 한 연결만 받는다
+    pipe_stop
     if [ -n "$PSTART" ]; then
-      # 끝난 이유
-      if ! alive $CM; then _why=comma-down; CM=; elif ! port_open $CM 7712; then _why=comma-refused; else _why=pipe-ended; fi
       _ran=$(( $(up) - PSTART )); PSTART=
-      blog "bridge ended after ${_ran}s ($_why), sent $($BB cat $C/sent 2>/dev/null || echo 0)+, awk rc $($BB cat $C/bridge_awk.rc 2>/dev/null || echo running)"
+      blog "bridge ended after ${_ran}s, awk rc $($BB cat $C/bridge_awk.rc 2>/dev/null || echo running), udp: $($BB cat $US 2>/dev/null)"
       [ $_ran -ge 30 ] && BACKOFF=5
       sleep $BACKOFF; [ $BACKOFF -lt 10 ] && BACKOFF=10
-      [ -z "$CM" ] && continue
     fi
-    $BB rm -f $C/sent $C/bridge_awk.rc
-    comma_kick
+    $BB rm -f $C/bridge_awk.rc
     pipe_start
-    say "bridge running -> $CM:7712" running
-    toast_once running "브리지 전송 시작 → 콤마 $CM"
+    say "bridge running -> udp $UDEST:7706" running
   fi
+  comma_watch
   # 디버그 파일 상한: 2MB 넘으면 bridge_dbg.old로 옮김(하나만 남김). 약 1분마다 본다.
   DBC=$(( ${DBC:-0} + 1 ))
   if [ $((DBC % 30)) = 0 ] && [ -f $C/bridge_dbg.txt ] && [ "$($BB wc -c < $C/bridge_dbg.txt)" -gt 2000000 ]; then
