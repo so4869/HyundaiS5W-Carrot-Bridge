@@ -1,0 +1,38 @@
+[nemesis]
+version=1.1
+id=dn8.bridge
+name=DN8 Bridge
+type=application,service
+package-version=0.2.5
+short-desc="순정내비→당근 브리지 (원격셸=개발용, 개발 후 제거)"
+detailed-desc="순정 내비 logcat에서 카메라·방지턱·제한속도를 읽고(내비가 제한속도를 모르면 공공 표준노드링크 칸 파일로 채움) USB Wi-Fi 동글(88x2bu)과 폰 핫스팟으로 콤마 당근(7712)에 보낸다. remote 서비스는 개발용 원격 셸이며 개발 완료 후 서비스에서 뺀다. 설정: /data/nemesis/dn8/config"
+os=any
+models=any
+postinstall=scripts/postinstall.sh
+preuninstall=scripts/preuninstall.sh
+
+[app.0]
+kind=sh
+path=bin/remote_once.sh
+uid=root
+
+[service.0]
+name=bridge
+kind=sh
+path=svc/bridge.sh
+uid=root
+mode=restart
+
+[service.1]
+name=remote
+kind=sh
+path=svc/remote.sh
+uid=root
+mode=restart
+
+[service.2]
+name=limit
+kind=sh
+path=svc/limit.sh
+uid=root
+mode=restart

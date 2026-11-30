@@ -1,0 +1,23 @@
+#!/system/bin/sh
+# 패키지를 지울 때: 우리 프로세스 정리, 드라이버 내리기 시도, usbfs 가드 폴더·상태 폴더(공공데이터 칸 파일 tiles 포함) 삭제. 핫스팟 정보(/data/nemesis/wifi)는 남긴다.
+export PATH=/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin
+BB=/system/bin/busybox
+C=/data/nemesis/dn8
+# 업데이트(install --update) 중에는 아무것도 지우지 않는다. update.sh가 /dev/.dn8-updating에 그때 uptime(초)을 적고
+# postinstall이 지운다. /dev는 재부팅하면 비고, 10분 넘은 표시는 무시한다(업데이트가 중간에 죽어 남은 경우, 11-30).
+if [ -f /dev/.dn8-updating ]; then
+  _t=$($BB cat /dev/.dn8-updating 2>/dev/null); read _u _r < /proc/uptime; _u=${_u%%.*}
+  case "$_t" in ''|*[!0-9]*) _t=-1 ;; esac
+  [ $_t -ge 0 ] && [ $_t -le $_u ] && [ $(( _u - _t )) -lt 600 ] && exit 0
+fi
+bid=$($BB cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+for f in bl.pid pipe.pid wpa.pid udhcpc.pid rsh.pid lk.pid; do
+  [ -f $C/$f ] || continue
+  set -- $($BB cat $C/$f); [ "$2" = "$bid" ] && kill $1 2>/dev/null
+done
+$BB killall udhcpc 2>/dev/null
+sleep 1
+rmmod 88x2bu 2>/dev/null || am broadcast -a com.hkmc.intent.action.TOAST -e com.hkmc.intent.extra.TOAST_MESSAGE "동글 드라이버는 재부팅하면 사라짐" --ez com.hkmc.intent.extra.TOAST_POPUPSHOWING true >/dev/null 2>&1
+for d in /dev/bus/usb/*/*; do [ -d "$d" ] && rmdir "$d" 2>/dev/null; done
+rm -rf $C
+exit 0

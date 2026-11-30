@@ -1,0 +1,367 @@
+#!/system/bin/sh
+# dn8.bridge / bridge 서비스: 동글 → 폰 핫스팟 → IP → 콤마 찾기 → 브리지(순정 내비 logcat → 콤마 7712).
+# NEMESIS mode=restart 로 돈다. 5번 연달아 죽으면 꺼지므로 기다릴 일은 모두 안에서 sleep 으로 처리하고 끝나지 않는다.
+. /data/nemesis/apps/dn8.bridge/lib/common.sh
+
+RP=/proc/net/rtl88x2bu/wlan0
+SV=$RP/survey_info
+KO=$P/bin/88x2bu.ko
+KO_MD5=4365323f5141ead1714a8c08207b9788
+AWK=$P/bin/bridge.awk
+
+blog "start pid $$ boot $(bootid) uptime $(up)"
+state_set bridge starting
+
+# ---------- 동글 드라이버 ----------
+# 연속 실패 방지: insmod 직전에 "insmod.trying <bootid>"를 쓰고, wlan0이 뜬 뒤 60초 버티면 지운다.
+# 부팅했는데 다른 부팅의 trying이 남아 있으면 = 지난번 드라이버를 올리다 재부팅된 것 → 이번 부팅은 올리지 않는다(표시를 skip으로 바꿈).
+# skip 표시가 남은 채 다시 부팅하면 그때는 다시 시도한다.
+DRV_SKIP=0
+drv_guard_check() {
+  _t=$C/insmod.trying
+  [ -f $_t ] || return 0
+  _c=$($BB cat $_t)
+  case "$_c" in
+    "skip "*) [ "${_c#skip }" = "$(bootid)" ] && return 1; $BB rm -f $_t; return 0 ;;
+    *) [ "$_c" = "$(bootid)" ] && return 0
+       echo "skip $(bootid)" > $_t; sync
+       blog "driver: previous boot rebooted while loading the driver -> not loading this boot"
+       toast "동글 드라이버를 올리다 재부팅된 흔적이 있어 이번 시동에는 안 올림"
+       return 1 ;;
+  esac
+}
+usbfs_guard() {
+  # 순정 USB 서비스가 새 장치에 AOA 요청을 보내면 동글 칩이 먹통이 됨 → 외부 포트 버스의 빈 번호 자리에 빈 폴더(재부팅하면 사라짐)
+  _b=
+  for _h in /sys/bus/usb/devices/usb[0-9]*; do
+    case "$(cd -P $_h 2>/dev/null && pwd -P)" in *dwc_otg*) _b=$($BB cat $_h/busnum); break ;; esac
+  done
+  [ -n "$_b" ] || return 1          # 외부 포트 버스(dwc_otg)가 아직 없음: 세우지 못함
+  DWC_BUS=$_b
+  _bd=/dev/bus/usb/$($BB awk -v n=$_b 'BEGIN { printf "%03d", n }')
+  [ -d $_bd ] || return 1             # usbfs 버스 폴더가 아직 없음
+  _i=2; _g=0
+  while [ $_i -le 127 ]; do
+    _n=$_bd/$($BB awk -v n=$_i 'BEGIN { printf "%03d", n }')
+    [ -e $_n ] || { mkdir $_n 2>/dev/null && _g=$((_g+1)); }
+    _i=$((_i+1))
+  done
+  [ $_g -gt 0 ] && blog "usbfs guard: $_bd, $_g slots"
+  return 0
+}
+ensure_driver() {
+  loaded 88x2bu && return 0
+  [ $DRV_SKIP = 1 ] && return 1
+  drv_guard_check || { DRV_SKIP=1; return 1; }
+  [ "$($BB md5sum $KO 2>/dev/null | $BB awk '{print $1}')" = "$KO_MD5" ] || { blog "driver: md5 mismatch"; DRV_SKIP=1; return 1; }
+  usbfs_guard || { blog "driver: usbfs guard not armed yet -> not loading"; return 1; }
+  # R5(11-30): 순정 USB 서비스가 동글에 AOA(액세서리 모드) 요청을 보냈는지. 개수와 첫 시각만.
+  _aoa=$(logcat -d -v time 2>/dev/null | $BB grep -E 'startAccessory|locateGoogleDevice|UsbAccesory|UsbTransport : init|mUsbTransport.init\(\) ret')
+  blog "aoa lines before insmod: $(echo "$_aoa" | $BB grep -c .) first=$(echo "$_aoa" | $BB head -1 | $BB cut -c1-18)"
+  bootid > $C/insmod.trying; sync
+  state_set insmod_uptime $(up)
+  blog "driver: insmod"
+  $BB rm -f $C/insmod.rc
+  ( /system/bin/insmod $KO ifname=wlan0 if2name=kpp%d rtw_country_code=KR > $C/insmod.out 2>&1; echo $? > $C/insmod.rc ) &
+  _w=0
+  while [ $_w -lt 15 ] && [ ! -s $C/insmod.rc ]; do sleep 1; _w=$((_w+1)); done
+  if loaded 88x2bu; then blog "driver: loaded (${_w}s)"; return 0; fi
+  blog "driver: insmod failed rc=$($BB cat $C/insmod.rc 2>/dev/null) $($BB cat $C/insmod.out 2>/dev/null)"
+  $BB rm -f $C/insmod.trying
+  return 1
+}
+# 부팅 때부터 꽂혀 있던 동글에는 드라이버가 올라와도 붙지 않는다(11-30 차: 동글 인식 11초, 드라이버 99초, wlan0 없음,
+# 손으로 다시 꽂자 바로 붙음). 꽂혀 있는데 인터페이스에 드라이버가 없으면 authorized 0→1로 소프트웨어로 뺐다 꽂는다
+# (차에서 시험: 약 25초 만에 핫스팟·콤마까지 다시 붙음).
+DONGLE_ID=0bda:b812
+dongle_unbound() {   # 출력: 장치 경로(/sys/bus/usb/devices/1-1)
+  for _d in /sys/bus/usb/devices/[0-9]*-*; do
+    case "$_d" in *:*) continue ;; esac
+    [ "$($BB cat $_d/idVendor 2>/dev/null):$($BB cat $_d/idProduct 2>/dev/null)" = "$DONGLE_ID" ] || continue
+    [ -e "$_d/${_d##*/}:1.0/driver" ] && continue
+    echo $_d; return 0
+  done
+  return 1
+}
+# R2(11-30): authorized 0→1만 쓴다. 대상은 id로 찾은 경로(허브 뒤면 1-1.x), 허브·모뎀 버스(tcc-ehci) 장치는 안 건드린다.
+# 쓰기 직전에 "드라이버 없음"을 다시 확인한다(붙어 있는 장치는 절대 안 건드림). 1을 쓰기 전에 가드를 다시 세우고, 1이 됐는지 읽어 확인.
+# R3: 부팅당 최대 3번(10초, 30초, 60초 뒤). 그래도 안 되면 fault=dongle-nobind, 알림 한 번, 그 뒤로는 손으로 꽂기를 기다린다.
+#   뒤집는 동안 재부팅되면 다음 부팅에 표시(replug.trying)가 남는다. 두 부팅 연속 그러면 자동 뺐다 꽂기를 끈다.
+dongle_replug() {
+  _d=$1
+  [ -e "$_d/${_d##*/}:1.0/driver" ] && { blog "replug: $_d is bound now, skipped"; return 1; }
+  [ "$($BB cat $_d/busnum 2>/dev/null)" = "${DWC_BUS:-1}" ] || { blog "replug: $_d not on the external bus, skipped"; return 1; }
+  if [ ${RPN:-0} = 0 ]; then
+    # R5: 처음 뒤집기 전의 상태
+    blog "replug evidence: authorized=$($BB cat $_d/authorized 2>/dev/null) bConfigurationValue=$($BB cat $_d/bConfigurationValue 2>/dev/null) ifdriver=$( (cd -P $_d/${_d##*/}:1.0/driver 2>/dev/null && pwd -P) | $BB sed 's#.*/##')"
+  fi
+  RPN=$(( ${RPN:-0} + 1 )); state_set replugs $RPN
+  blog "dongle plugged but driver not bound -> software replug #$RPN ($_d)"
+  bootid > $C/replug.trying; sync
+  echo 0 > $_d/authorized; sleep 2
+  usbfs_guard
+  _k=0
+  while [ $_k -lt 4 ]; do
+    echo 1 > $_d/authorized 2>/dev/null
+    [ "$($BB cat $_d/authorized 2>/dev/null)" = 1 ] && break
+    _k=$((_k + 1)); blog "replug: authorized not 1 after write (try $_k)"; sleep 1
+  done
+  $BB rm -f $C/replug.trying; sync
+  return 0
+}
+replug_guard_check() {   # 서비스 시작 때 한 번
+  REPLUG_OFF=0
+  if [ -f $C/replug.trying ]; then
+    if [ "$($BB cat $C/replug.trying)" = "$(bootid)" ]; then $BB rm -f $C/replug.trying   # 같은 부팅에서 서비스만 다시 뜸
+    else
+      _n=$(( $($BB cat $C/replug.crash 2>/dev/null || echo 0) + 1 )); echo $_n > $C/replug.crash; $BB rm -f $C/replug.trying; sync
+      blog "replug: previous boot ended during a replug ($_n in a row)"
+    fi
+  else
+    # 연속이 끊기면 0으로(이미 2 이상으로 꺼진 상태는 그대로: 다시 켜려면 $C/replug.crash를 지운다)
+    _n=$($BB cat $C/replug.crash 2>/dev/null || echo 0); [ "$_n" = 1 ] && echo 0 > $C/replug.crash
+  fi
+  [ "$($BB cat $C/replug.crash 2>/dev/null || echo 0)" -ge 2 ] && { REPLUG_OFF=1; state_set fault replug-disabled; blog "FAULT: two boots in a row ended during a replug -> automatic replug off (to re-enable: rm /data/nemesis/dn8/replug.crash)"; }
+  return 0
+}
+stock_wifi_on() { loaded bcmdhd || [ "$(settings get global wifi_on 2>/dev/null)" = 1 ]; }
+
+# ---------- 핫스팟 접속 ----------
+ifx() { $BB cat /sys/class/net/wlan0/ifindex 2>/dev/null; }
+oper() { $BB cat /sys/class/net/wlan0/operstate 2>/dev/null; }
+fwidle() { [ "$($BB cat $RP/fwstate 2>/dev/null | $BB tr -d ' \n')" = "fwstate=0x8" ]; }
+wpa_stop() { pidfile_kill $C/wpa.pid wpa_supplicant; }
+dh_stop() { $BB killall udhcpc 2>/dev/null; $BB rm -f $C/udhcpc.pid $W/lease; }
+write_wpa_conf() {
+  # wpa_supplicant은 wifi(1010) 사용자로 돈다 → system:wifi 660, ctrl 폴더는 wifi 소유
+  mkdir -p $W/ctrl
+  $BB chown 0:1010 $W 2>/dev/null; chmod 750 $W
+  $BB chown 1010:1010 $W/ctrl 2>/dev/null; chmod 770 $W/ctrl
+  umask 027
+  $BB printf 'ctrl_interface=%s\nap_scan=1\ncountry=KR\np2p_disabled=1\nupdate_config=0\n' $W/ctrl > $W/wpa.conf
+  $BB awk '{ sub(/\r$/, "") } /^[ \t]*#/ { next }
+    index($0, "ssid=") == 1 && s == "" { s = substr($0, 6) }
+    index($0, "psk=") == 1 && p == "" { p = substr($0, 5) }
+    END {
+      if (s == "" || p == "" || length(p) < 8 || length(p) > 63 || index(s, "\"") || index(p, "\"")) exit 1
+      printf "network={\n\tssid=\"%s\"\n\tpsk=\"%s\"\n\tkey_mgmt=WPA-PSK\n\tproto=RSN\n\tieee80211w=1\n\tscan_ssid=1\n}\n", s, p
+    }' $W/wifi.conf >> $W/wpa.conf
+  _rc=$?
+  umask 022
+  $BB chown 1000:1010 $W/wpa.conf 2>/dev/null; chmod 660 $W/wpa.conf
+  chcon u:object_r:wifi_data_file:s0 $W $W/ctrl $W/wpa.conf 2>/dev/null
+  return $_rc
+}
+write_dhcp_sh() {
+  # busybox 1.8.1 udhcpc는 스크립트에 자기 변수만 넘긴다 → 고정 경로에 쓴다
+  cat > $W/dhcp.sh <<'EOS'
+#!/system/bin/sh
+BB=/system/bin/busybox
+case "$1" in
+  bound|renew)
+    if [ "$1" = bound ] && $BB ifconfig | $BB awk '/^[^ \t]/ { dev = $1 } dev != "wlan0" && /inet addr:/' | $BB grep -q "addr:${ip%.*}\."; then
+      echo "$1 ip=$ip REFUSED: subnet already used by another interface" >> /data/nemesis/wifi/dhcp-events.txt; exit 1
+    fi
+    $BB ifconfig $interface $ip netmask ${subnet:-255.255.255.0}
+    echo "$1 ip=$ip router=$router lease=$lease" >> /data/nemesis/wifi/dhcp-events.txt
+    echo "$ip $router" > /data/nemesis/wifi/lease ;;
+  deconfig) $BB ifconfig $interface 0.0.0.0; rm -f /data/nemesis/wifi/lease; echo deconfig >> /data/nemesis/wifi/dhcp-events.txt ;;
+  *) echo "$1" >> /data/nemesis/wifi/dhcp-events.txt ;;
+esac
+EOS
+  chmod 755 $W/dhcp.sh
+}
+dh_events() {   # dhcp.sh가 쓴 일을 로그로(내용은 IP뿐)
+  [ -f $W/dhcp-events.txt ] || return 0
+  while read _l; do blog "dhcp: $_l"; done < $W/dhcp-events.txt
+  $BB rm -f $W/dhcp-events.txt
+}
+kick() {   # $1 = hup | updown
+  if [ "$1" = hup ]; then pidfile_alive $C/wpa.pid wpa_supplicant && kill -HUP ${_pid}; blog "link: SIGHUP"
+  else $BB ifconfig wlan0 down 2>/dev/null; sleep 2; $BB ifconfig wlan0 up 2>/dev/null; blog "link: wlan0 down/up"; fi
+}
+v6off() {
+  echo 0 > /proc/sys/net/ipv6/conf/wlan0/accept_ra 2>/dev/null
+  echo 1 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null
+}
+# 동글이 꽂혀 있는 동안 한 번: ifconfig up, wpa_supplicant, 검색 시작
+link_start() {
+  IFX=$(ifx); IP=; R=
+  wpa_stop; dh_stop
+  $BB ifconfig wlan0 up 2>/dev/null; sleep 2
+  if [ ! -s $W/wifi.conf ] || ! write_wpa_conf; then
+    blog "link: no valid wifi.conf (ssid=, psk=) -> waiting"
+    toast_once nowifi "핫스팟 정보(wifi.conf)가 없거나 형식이 틀림 — SSD로 넣어 주세요"
+    return 1
+  fi
+  write_dhcp_sh
+  /system/bin/wpa_supplicant -D nl80211 -i wlan0 -c $W/wpa.conf > /dev/null 2>&1 &
+  echo "$! $(bootid)" > $C/wpa.pid
+  sleep 3
+  # 안드로이드용 wpa_supplicant는 시작할 때 스스로 검색하지 않는다 → SIGHUP, 15초 뒤에도 대기면 down/up
+  kick hup; sleep 15
+  fwidle && [ "$(oper)" != up ] && kick updown
+  LK=$(up)
+  return 0
+}
+
+# ---------- 콤마 찾기 ----------
+hex4() { echo $1 | $BB awk -F. '{ printf "%02X%02X%02X%02X", $4, $3, $2, $1 }'; }
+port_open() {   # busybox nc는 입력이 끝나면 바로 끊으니 3초 열어 둔다. 맺어졌던 흔적(02 SYN_SENT 아닌 상태)이면 열림
+  ( sleep 3 | $BB nc $1 $2 > /dev/null 2>&1 ) &
+  sleep 2
+  _ph=$(echo $2 | $BB awk '{ printf "%04X", $1 }')
+  $BB grep -i " $(hex4 $1):$_ph 0[134568] " /proc/net/tcp > /dev/null
+}
+alive() { ping -c 1 -w 2 $1 > /dev/null 2>&1; }
+find_comma() {
+  CM=
+  if [ "$COMMA_IP" != auto ]; then alive $COMMA_IP && { CM=$COMMA_IP; return 0; }; return 1; fi
+  _s=$($BB cat $C/comma.ip 2>/dev/null)
+  [ -n "$_s" ] && alive $_s && port_open $_s 7712 && { CM=$_s; return 0; }
+  _net=${IP%.*}; _i=1
+  while [ $_i -le 254 ]; do
+    [ "$_net.$_i" != "$IP" ] && { ping -c 1 -w 1 $_net.$_i > /dev/null 2>&1 & }
+    [ $((_i % 32)) = 0 ] && sleep 1
+    _i=$((_i+1))
+  done
+  sleep 3
+  for _c in $($BB awk -v n="$_net." 'NR > 1 && index($1, n) == 1 && $3 == "0x2" && $6 == "wlan0" { print $1 }' /proc/net/arp); do
+    [ "$_c" = "$R" ] && continue
+    port_open $_c 7712 && { CM=$_c; echo $CM > $C/comma.ip; return 0; }
+  done
+  return 1
+}
+
+# ---------- 브리지 파이프 ----------
+pipe_stop() {
+  pidfile_kill $C/bl.pid logcat
+  sleep 1
+  pidfile_kill $C/pipe.pid nc
+}
+pipe_start() {
+  MK=dn8mark-$$-$(up); /system/bin/log -t dn8bridge $MK
+  _dbg=; [ "$DEBUG" = 1 ] && _dbg="-v DEBUG=1 -v DBGFILE=$C/bridge_dbg.txt"
+  # 공공데이터 채움(limit 서비스의 dn8limit 줄): fill=0이면 끔, fill_max=0이면 상한 없음(110까지)
+  _fm=$FILL_MAX; [ "$_fm" = 0 ] && _fm=110
+  # 보낸 줄은 저장하지 않고 개수만 센다(60줄마다 상태 파일)
+  ( logcat -v threadtime -s ExSL ClusterService SystemService dn8bridge dn8limit 2>/dev/null & echo "$! $(bootid)" > $C/bl.pid; wait ) \
+    | { $BB awk -v MARK=$MK -v SCHOOL_CAP=$SCHOOL_CAP -v UNKNOWN_LIMIT=$UNKNOWN_LIMIT -v FILL=$FILL -v FILL_MAX=$_fm $_dbg -f $AWK; echo "$? $(up)" > $C/bridge_awk.rc; } \
+    | $BB awk -v F=$C/sent '{ print; fflush(); n++; if (n % 60 == 0) { print n > F; close(F) } }' \
+    | $BB nc $CM 7712 > /dev/null 2>&1 &
+  echo "$! $(bootid)" > $C/pipe.pid
+  PSTART=$(up)
+}
+# logcat·awk가 죽어도 nc는 소켓을 붙든 채 남는다(차에서 11-30 확인) → logcat도 같이 본다
+pipe_alive() { pidfile_alive $C/pipe.pid nc && pidfile_alive $C/bl.pid logcat; }
+
+# ---------- 본 순서 ----------
+# R1(11-30): 맨 먼저 usbfs 가드. 부팅 때 꽂혀 있던 동글에 순정 USB 서비스가 AOA를 보내기 전에 막는다(부팅 완료를 기다리기 전).
+# 버스가 아직 없으면 세워질 때까지 1초마다 다시(C1). 드라이버는 가드가 선 뒤에만 올린다(ensure_driver도 확인).
+_g0=$(up); until usbfs_guard; do sleep 1; [ $(( $(up) - _g0 )) = 60 ] && blog "usbfs guard: external bus not found for 60 s, still trying"; done
+state_set guard_armed_uptime $(up); blog "usbfs guard armed at uptime $(up)"
+state_set replugs 0; state_set bound_uptime ""; RPN=0; BOUND=
+replug_guard_check
+boot_wait
+# R4: 동글이 커널에 처음 보인 시각(부팅 후 초). 시작 때 없으면(허브 뒤라 늦게 잡힘) 동글이 처음 보일 때 다시 읽는다(C3).
+enum_note() {
+  [ -n "$ENUMT" ] && return 0
+  ENUMT=$(dmesg 2>/dev/null | $BB grep "idVendor=${DONGLE_ID%:*}, idProduct=${DONGLE_ID#*:}" | $BB head -1 | $BB sed 's/^[^[]*\[ *//; s/\].*//')
+  state_set dongle_enum_uptime "$ENUMT"
+}
+ENUMT=; enum_note
+# 업데이트 표시가 남아 있으면(업데이트가 중간에 죽음) 고장으로 남기고 지운다. 남아 있으면 진짜 삭제 때 정리를 건너뛴다.
+for _f in /data/nemesis/dn8.updating /dev/.dn8-updating; do
+  [ -f $_f ] || continue
+  [ $_f = /dev/.dn8-updating ] && [ $(( $(up) - $($BB cat $_f 2>/dev/null || echo 0) )) -lt 600 ] && continue
+  blog "FAULT: stale update flag $_f removed"; state_set fault stale-update-flag; rm -f $_f
+done
+STATE=; BACKOFF=5; LASTLOG=
+say() { [ "$1" != "$LASTLOG" ] && { blog "$1"; LASTLOG=$1; }; state_set bridge "$2"; }
+
+while :; do
+  cfg_load
+  if [ "$ENABLED" != 1 ]; then say "disabled in config" disabled; pipe_stop; wpa_stop; dh_stop; sleep 60; continue; fi
+  if stock_wifi_on; then say "stock wifi is on -> waiting" stock-wifi; sleep 60; continue; fi
+  if ! ensure_driver; then say "driver not loaded -> waiting" no-driver; sleep 60; continue; fi
+  if [ ! -e /sys/class/net/wlan0 ]; then
+    # 동글이 빠짐: 우리 프로세스 정리(가드·드라이버는 그대로), 다시 꽂히면 처음부터 접속
+    [ -n "$IFX" ] && { pipe_stop; wpa_stop; dh_stop; IFX=; IP=; CM=; PSTART=; blog "dongle gone"; }
+    say "waiting for the dongle" no-dongle; state_set ip ""
+    # 꽂혀 있는데 안 붙었으면: 10초, 30초, 60초 기다려 보고 소프트웨어로 뺐다 꽂기(R3, 부팅당 3번)
+    if _ud=$(dongle_unbound); then
+      [ -z "$NB" ] && { NB=$(up); enum_note; }
+      case ${RPN:-0} in 0) _wt=10 ;; 1) _wt=30 ;; *) _wt=60 ;; esac
+      if [ $REPLUG_OFF = 1 ]; then
+        [ -z "$NOBIND" ] && [ $(( $(up) - NB )) -ge 10 ] && { NOBIND=1; blog "dongle plugged but not bound, automatic replug is off -> waiting for a hand replug"; toast "동글이 꽂혀 있는데 인식이 안 됩니다. 손으로 한 번 뺐다 꽂아 주세요"; }
+        sleep 5
+      elif [ ${RPN:-0} -ge 3 ]; then
+        state_set fault dongle-nobind
+        [ -z "$NOBIND" ] && { NOBIND=1; blog "FAULT: dongle still not bound after 3 software replugs -> waiting for a hand replug"; toast "동글이 꽂혀 있는데 인식이 안 됩니다. 손으로 한 번 뺐다 꽂아 주세요"; }
+        sleep 5
+      elif [ $(( $(up) - NB )) -ge $_wt ]; then
+        dongle_replug $_ud; NB=$(up)
+      fi
+    else NB=; fi
+    sleep 2; continue
+  fi
+  # 동글이 있음: 처음이거나 다시 꽂혔으면 접속부터
+  [ -z "$BOUND" ] && { BOUND=$(up); enum_note; state_set bound_uptime $BOUND; blog "wlan0 up at uptime $BOUND (replugs $RPN)"; }
+  if [ "$(ifx)" != "$IFX" ] || ! pidfile_alive $C/wpa.pid wpa_supplicant; then
+    pipe_stop
+    say "dongle present (ifindex $(ifx)) -> joining hotspot" joining
+    link_start || { sleep 60; IFX=; continue; }
+  fi
+  # wlan0이 뜬 뒤 60초 버티면 연속 실패 표시를 지운다
+  [ -f $C/insmod.trying ] && [ $(( $(up) - ${LK:-0} )) -ge 60 ] && $BB grep -qv '^skip' $C/insmod.trying && $BB rm -f $C/insmod.trying
+  if [ "$(oper)" != up ]; then
+    pipe_stop
+    say "hotspot not joined" not-joined; state_set ip ""
+    # 연결 중이 아닐 때만 다시 검색을 건다(60초 간격, HUP과 down/up 번갈아)
+    if [ $(( $(up) - ${LK:-0} )) -ge 60 ]; then LK=$(up); KN=$(( ${KN:-0} + 1 )); [ $((KN % 2)) = 1 ] && kick hup || kick updown; fi
+    sleep 3; continue
+  fi
+  # IP: udhcpc를 계속 띄워 두면 표준대로 스스로 연장한다
+  if ! pidfile_alive $C/udhcpc.pid udhcpc; then
+    $BB killall udhcpc 2>/dev/null; $BB rm -f $W/lease
+    $BB udhcpc -f -i wlan0 -H SonataIptime -s $W/dhcp.sh > /dev/null 2>&1 &
+    echo "$! $(bootid)" > $C/udhcpc.pid
+    _t=0; while [ $_t -lt 20 ] && [ ! -s $W/lease ]; do sleep 1; _t=$((_t+1)); done
+  fi
+  dh_events
+  if [ ! -s $W/lease ]; then [ -n "$IP" ] && { pipe_stop; IP=; CM=; PSTART=; }; say "joined, waiting for IP" no-ip; state_set ip ""; sleep 5; continue; fi
+  set -- $($BB cat $W/lease)
+  if [ "$1" != "$IP" ]; then
+    pipe_stop; IP=$1; R=$2; CM=
+    blog "ip $IP (router $R)"; state_set ip $IP
+    sleep 10; v6off
+  fi
+  # 콤마
+  if [ -z "$CM" ]; then
+    if find_comma; then blog "comma $CM"; state_set comma $CM; toast_once comma "콤마 연결 준비: $CM"
+    else say "comma not found (port 7712)" no-comma; state_set comma ""; sleep 30; continue; fi
+  fi
+  # 브리지
+  if ! pipe_alive; then
+    pipe_stop   # 남은 쪽(nc 또는 logcat) 정리: 당근 7712는 한 번에 한 연결만 받는다
+    if [ -n "$PSTART" ]; then
+      # 끝난 이유
+      if ! alive $CM; then _why=comma-down; CM=; elif ! port_open $CM 7712; then _why=comma-refused; else _why=pipe-ended; fi
+      _ran=$(( $(up) - PSTART )); PSTART=
+      blog "bridge ended after ${_ran}s ($_why), sent $($BB cat $C/sent 2>/dev/null || echo 0)+, awk rc $($BB cat $C/bridge_awk.rc 2>/dev/null || echo running)"
+      [ $_ran -ge 30 ] && BACKOFF=5
+      sleep $BACKOFF; [ $BACKOFF -lt 10 ] && BACKOFF=10
+      [ -z "$CM" ] && continue
+    fi
+    $BB rm -f $C/sent $C/bridge_awk.rc
+    pipe_start
+    say "bridge running -> $CM:7712" running
+    toast_once running "브리지 전송 시작 → 콤마 $CM"
+  fi
+  # 디버그 파일 상한: 2MB 넘으면 bridge_dbg.old로 옮김(하나만 남김). 약 1분마다 본다.
+  DBC=$(( ${DBC:-0} + 1 ))
+  if [ $((DBC % 30)) = 0 ] && [ -f $C/bridge_dbg.txt ] && [ "$($BB wc -c < $C/bridge_dbg.txt)" -gt 2000000 ]; then
+    $BB mv -f $C/bridge_dbg.txt $C/bridge_dbg.old; blog "debug file over 2 MB -> rotated to bridge_dbg.old"
+  fi
+  sleep 2
+done
