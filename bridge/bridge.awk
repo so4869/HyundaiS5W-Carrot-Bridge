@@ -1,5 +1,6 @@
-# dn8-bridge v0.6 (2026-11-30): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.6.1 (2026-11-30): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #   v0.6: 도로 제한속도 조회(limit.awk v1)를 이 스크립트 안으로 합침. logcat 1개 -> awk 1개 -> nc 1개.
+#   v0.6.1: CPU 줄이기 2건(쓰지 않는 CoNA 줄을 맨 앞에서 버림, 링크 단위 범위 검사) + 도로 제한속도가 바뀔 때 RL_BURST번 보냄.
 #
 # 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
 #               logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge \
@@ -24,6 +25,10 @@
 #   SCHOOL_HOLD  상한을 걸 때 보내는 남은 거리 m(매 패킷 다시 채움)            기본 150
 #   UNKNOWN_LIMIT 도로 제한속도를 모를 때 보낼 값(0이면 당근이 30으로 처리)    기본 0
 #   HB           보내는 최소 주기(초)                                         기본 1
+#   RL_BURST     도로 제한속도 값이 바뀐 패킷을 이 횟수만큼 이어서 보냄(1 = 한 번만)        기본 6
+#                당근은 지금 값과 다른 도로 제한속도가 6패킷 이어져야 받아들인다(carrot_serv.py 1717~1725행,
+#                시간이 아니라 패킷 수로 셈). 1초에 한 번 보내면 약 6초 늦는다(2026-11-30 주행에서 5.5~7.5초).
+#                값의 안정은 이쪽에서 이미 확인하므로(조회 채택 규칙) 바뀐 패킷을 6번 보내 바로 받아들이게 한다.
 #   STALE        달리는 중 이 초 동안 갱신이 없으면 그 항목을 내림             기본 4
 #   ZONE_OFF     보호구역 "항목 없음"이 이 초 이어지면 구역을 벗어난 것으로 봄   기본 1
 #   FILL         1이면 내비가 도로 제한속도를 모를 때 조회 값으로 채움(0 = 조회 자체를 안 함)   기본 1
@@ -128,7 +133,15 @@ function load_tile(ix, iy,   f, line, n, a, k, j, r) {
     n = split(line, a, " ")
     if (n >= 6) {
       nl++; lspd[nl] = a[1] + 0; lflag[nl] = a[2] + 0; lnp[nl] = int((n - 2) / 2)
-      for (j = 1; j <= lnp[nl]; j++) { lx[nl, j] = a[1 + 2 * j] + 0; ly[nl, j] = a[2 + 2 * j] + 0 }
+      for (j = 1; j <= lnp[nl]; j++) {
+        lx[nl, j] = a[1 + 2 * j] + 0; ly[nl, j] = a[2 + 2 * j] + 0
+        # 링크 전체를 감싸는 범위(match_pt가 먼 링크를 통째로 건너뛰는 데 씀)
+        if (j == 1) { bx0[nl] = lx[nl, 1]; bx1[nl] = lx[nl, 1]; by0[nl] = ly[nl, 1]; by1[nl] = ly[nl, 1] }
+        else {
+          if (lx[nl, j] < bx0[nl]) bx0[nl] = lx[nl, j]; if (lx[nl, j] > bx1[nl]) bx1[nl] = lx[nl, j]
+          if (ly[nl, j] < by0[nl]) by0[nl] = ly[nl, j]; if (ly[nl, j] > by1[nl]) by1[nl] = ly[nl, j]
+        }
+      }
     }
     r = (getline line < f)
   }
@@ -143,6 +156,8 @@ function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, a
   R = RADIUS / ky + 2
   bestd = RADIUS + 1; bests = -1; conflict = 0
   for (k = 1; k <= nl; k++) {
+    # 링크 범위 밖이면 그 링크의 어떤 구간도 아래 구간 범위 검사를 통과하지 못한다(결과는 같고 계산만 줄어듦)
+    if (bx0[k] - R > qx || bx1[k] + R < qx || by0[k] - R > qy || by1[k] + R < qy) continue
     for (j = 1; j < lnp[k]; j++) {
       x1 = lx[k, j]; y1 = ly[k, j]; x2 = lx[k, j + 1]; y2 = ly[k, j + 1]
       if ((x1 < x2 ? x1 : x2) - R > qx || (x1 > x2 ? x1 : x2) + R < qx) continue
@@ -234,7 +249,7 @@ function lk_tick(   s, fv, mv) {
   }
 }
 
-function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js) {
+function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js, nrep) {
   if (!live) { last_emit = now; dirty = 0; return }
   sdi = -1; lim = 0; dist = 0; bt = -1; bs = 0; bd = 0; pt = -1; pd = 0
 
@@ -273,7 +288,10 @@ function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js) {
   js = js ",\"nGoPosDist\":0,\"nGoPosTime\":0,\"szPosRoadName\":\"\""
   if (speed >= 0) js = js ",\"nPosSpeed\":" speed
   js = js "}}"
-  print js
+  nrep = (RL_BURST > 1 && rl != rl_sent) ? RL_BURST : 1
+  if (nrep > 1) dbg("road limit sent " rl_sent " -> " rl " x" nrep)
+  rl_sent = rl
+  for (; nrep > 0; nrep--) print js
   fflush()
   last_emit = now; dirty = 0
 }
@@ -283,6 +301,8 @@ BEGIN {
   if (SCHOOL_HOLD == "") SCHOOL_HOLD = 150
   if (UNKNOWN_LIMIT == "") UNKNOWN_LIMIT = 0
   if (HB == "") HB = 1
+  if (RL_BURST == "") RL_BURST = 6
+  RL_BURST += 0; rl_sent = -1; cona_k = ""
   if (STALE == "") STALE = 4
   if (ZONE_OFF == "") ZONE_OFF = 1
   if (DBGFILE == "") DEBUG = 0
@@ -309,12 +329,18 @@ BEGIN {
 
 {
   # 시각: logcat -v time / threadtime 모두 둘째 칸이 "HH:MM:SS.mmm"
+  # CoNA 줄은 입력의 3분의 2다(주행 중 초당 수십 줄). 쓰는 것은 위치 줄뿐이고, 그 밖에는 내비 줄이 없을 때(정차 등)
+  # 시계 노릇만 한다. 그래서 위치 줄과 "0.5초마다 처음 온 줄"만 남기고 나머지는 시각을 풀기 전에 버린다.
+  # threadtime은 여섯째 칸이 꼬리표, time은 셋째 칸이 "I/CoNA" 꼴
+  cona = ($6 == "CoNA" || substr($3, 2, 5) == "/CoNA")
+  if (cona) {
+    ck = substr($2, 1, 8) (substr($2, 10, 1) < "5" ? "a" : "b")
+    if (ck == cona_k && index($0, "[POS_15]") == 0) next
+    cona_k = ck
+  }
   if ($2 !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) next
   now = tsec($2); last_t = now
   if (!live && index($0, MARK) > 0) { live = 1; dbg("mark seen: sending from here"); mark() }
-  # CoNA 줄은 양이 많다(주행 중 초당 수십 줄). 꼬리표로 먼저 갈라 아래 내비 항목 검사를 건너뛴다.
-  # threadtime은 여섯째 칸이 꼬리표, time은 셋째 칸이 "I/CoNA" 꼴
-  cona = ($6 == "CoNA" || substr($3, 2, 5) == "/CoNA")
 }
 
 # 표시 줄 전의 위치는 쓰지 않는다(버퍼에 남은 지난 위치로 칸 파일을 읽지 않게)
