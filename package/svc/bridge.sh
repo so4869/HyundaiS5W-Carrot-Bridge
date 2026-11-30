@@ -255,6 +255,66 @@ pipe_start() {
 # logcat·awk가 죽어도 nc는 소켓을 붙든 채 남는다(차에서 11-30 확인) → logcat도 같이 본다
 pipe_alive() { pidfile_alive $C/pipe.pid nc && pidfile_alive $C/bl.pid logcat; }
 
+# ---------- 허브 허용 (11-30 결정) ----------
+# 순정 커널은 바깥 허브를 모두 거부한다(hub_probe: hdev->level == 1이면 "hub nested too deep", -E2BIG).
+# bin/hubunlock.ko가 그 비교 하나(hub_probe+0x4c, cmp r3,#1)를 메모리에서 #6(일반 리눅스 값)으로 바꾼다.
+# - 모듈은 hub_probe 주소 끝자리와 그 자리의 명령어가 정확히 맞을 때만 쓰고(아니면 아무것도 안 쓰고 거부), 읽어 확인한다.
+# - 모듈은 일부러 오류로 끝나 커널에 남지 않는다: insmod "Try again" = 방금 바꿈, "File exists" = 이번 부팅에 이미 바뀜.
+# - 바꾼 것은 메모리에만 있어 재부팅하면 순정으로 돌아간다 → 부팅마다 한 번.
+# 연속 실패 방지: insmod 직전에 hub.trying(bootid)을 쓰고 끝나면 지운다. 다음 부팅에 남아 있으면 = 바꾸는 중에 부팅이 끝남.
+# 두 부팅 연속이면 허브 허용을 끈다(fault=hub-patch-disabled, 다시 켜려면 rm /data/nemesis/dn8/hub.crash).
+# 끄기: 설정 hub=0. 꺼지거나 거부되면 허브 뒤의 동글은 안 붙으므로 알림으로 "동글을 헤드유닛에 바로" 안내.
+HUB_KO=$P/bin/hubunlock.ko
+HUB_KO_MD5=2513985ca42ee60018c95a744d3f26e1
+hub_patch() {
+  [ "$HUB" = 1 ] || { blog "hub: off in config"; state_set hub off; return 0; }
+  if [ -f $C/hub.trying ]; then
+    if [ "$($BB cat $C/hub.trying)" != "$(bootid)" ]; then
+      _n=$(( $($BB cat $C/hub.crash 2>/dev/null || echo 0) + 1 )); echo $_n > $C/hub.crash
+      blog "hub: previous boot ended while patching ($_n in a row)"
+    fi
+    $BB rm -f $C/hub.trying; sync
+  else
+    _n=$($BB cat $C/hub.crash 2>/dev/null || echo 0); [ "$_n" = 1 ] && echo 0 > $C/hub.crash
+  fi
+  if [ "$($BB cat $C/hub.crash 2>/dev/null || echo 0)" -ge 2 ]; then
+    state_set hub disabled; state_set fault hub-patch-disabled
+    blog "FAULT: two boots in a row ended while patching -> hub support off (to re-enable: rm /data/nemesis/dn8/hub.crash)"
+    toast "허브 기능을 껐습니다(패치 중 재부팅 2번). 동글을 헤드유닛에 바로 꽂아 주세요"
+    return 1
+  fi
+  [ "$($BB md5sum $HUB_KO 2>/dev/null | $BB awk '{print $1}')" = "$HUB_KO_MD5" ] || { blog "hub: module md5 mismatch -> not patching"; state_set hub bad-module; return 1; }
+  bootid > $C/hub.trying; sync
+  _o=$(/system/bin/insmod $HUB_KO 2>&1)
+  $BB rm -f $C/hub.trying; sync
+  _m=$(dmesg 2>/dev/null | $BB grep 'hubunlock' | $BB tail -1 | $BB sed 's/^[^]]*\] //')
+  case "$_o" in
+    *"Try again"*) state_set hub patched; blog "hub: patched at uptime $(up): $_m" ;;
+    *"File exists"*) state_set hub patched; blog "hub: already patched this boot" ;;
+    *) state_set hub refused; state_set fault hub-patch-refused
+       blog "FAULT: hub patch refused, nothing written: $_o / $_m"
+       toast "허브 기능을 쓸 수 없습니다(커널이 다름). 동글을 헤드유닛에 바로 꽂아 주세요"
+       return 1 ;;
+  esac
+  hub_bind
+  return 0
+}
+# 패치 전에 잡혀 거부된 허브(드라이버 없는 허브 인터페이스, 외부 포트 버스만)를 다시 붙인다.
+# 먼저 hub 드라이버에 bind, 안 되면 그 허브 장치를 authorized 0→1(동글 뺐다 꽂기와 같은 방식).
+hub_bind() {
+  for _i in /sys/bus/usb/devices/${DWC_BUS:-1}-*:*; do
+    [ -d "$_i" ] || continue
+    [ "$($BB cat $_i/bInterfaceClass 2>/dev/null)" = 09 ] || continue
+    [ -e $_i/driver ] && continue
+    echo ${_i##*/} > /sys/bus/usb/drivers/hub/bind 2>/dev/null; sleep 1
+    if [ -e $_i/driver ]; then blog "hub: bound ${_i##*/}"; continue; fi
+    _hd=${_i%:*}
+    blog "hub: bind ${_i##*/} failed -> authorized 0/1 on ${_hd##*/}"
+    echo 0 > $_hd/authorized; sleep 2; usbfs_guard; echo 1 > $_hd/authorized; sleep 2
+    if [ -e $_i/driver ]; then blog "hub: bound ${_i##*/} after authorized 0/1"; else blog "hub: ${_i##*/} still not bound"; state_set fault hub-not-bound; fi
+  done
+}
+
 # ---------- 본 순서 ----------
 # R1(11-30): 맨 먼저 usbfs 가드. 부팅 때 꽂혀 있던 동글에 순정 USB 서비스가 AOA를 보내기 전에 막는다(부팅 완료를 기다리기 전).
 # 버스가 아직 없으면 세워질 때까지 1초마다 다시(C1). 드라이버는 가드가 선 뒤에만 올린다(ensure_driver도 확인).
@@ -262,6 +322,8 @@ _g0=$(up); until usbfs_guard; do sleep 1; [ $(( $(up) - _g0 )) = 60 ] && blog "u
 state_set guard_armed_uptime $(up); blog "usbfs guard armed at uptime $(up)"
 state_set replugs 0; state_set bound_uptime ""; RPN=0; BOUND=
 replug_guard_check
+# 허브 허용은 가드가 선 뒤, 부팅 완료를 기다리기 전(허브 뒤 동글이 일찍 잡히게). 동글 드라이버(insmod)는 그 뒤 원래대로.
+cfg_load; hub_patch
 boot_wait
 # R4: 동글이 커널에 처음 보인 시각(부팅 후 초). 시작 때 없으면(허브 뒤라 늦게 잡힘) 동글이 처음 보일 때 다시 읽는다(C3).
 enum_note() {
