@@ -267,7 +267,7 @@ pipe_start() {
   # 보낸 줄은 저장하지 않는다. 개수는 udpsend 상태 파일(sent)에. WRAP=0 = UDP 7706용(껍데기 {"rgdata":...} 없이 한 줄 = 한 데이터그램)
   $BB rm -f $US
   ( logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge 2>/dev/null & echo "$! $(bootid)" > $C/bl.pid; wait ) \
-    | { $BB awk -v MARK=$MK -v WRAP=0 -v SCHOOL_CAP=$SCHOOL_CAP -v UNKNOWN_LIMIT=$UNKNOWN_LIMIT -v FILL=$FILL -v FILL_MAX=$_fm -v TILES=$TILES -v STATFILE=$C/limit_stat $_dbg -f $AWK; echo "$? $(up)" > $C/bridge_awk.rc; } \
+    | { $BB awk -v MARK=$MK -v WRAP=0 -v SCHOOL_CAP=$SCHOOL_CAP -v UNKNOWN_LIMIT=$UNKNOWN_LIMIT -v FILL=$FILL -v FILL_MAX=$_fm -v TILES=$TILES -v CONFLICT=$CONFLICT -v STATFILE=$C/limit_stat $_dbg -f $AWK; echo "$? $(up)" > $C/bridge_awk.rc; } \
     | $P/bin/udpsend $UDEST 7706 $US 7705 > /dev/null 2>&1 &
   echo "$! $(bootid)" > $C/pipe.pid
   CSTATE=

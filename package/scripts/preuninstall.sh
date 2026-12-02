@@ -11,6 +11,8 @@ if [ -f /dev/.dn8-updating ]; then
   [ $_t -ge 0 ] && [ $_t -le $_u ] && [ $(( _u - _t )) -lt 600 ] && exit 0
 fi
 bid=$($BB cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+# drivelog 서비스의 logcat(pid는 /dev에)
+[ -f /dev/.dn8-drivelog.pid ] && kill $($BB cat /dev/.dn8-drivelog.pid) 2>/dev/null
 for f in bl.pid pipe.pid wpa.pid udhcpc.pid rsh.pid lk.pid; do
   [ -f $C/$f ] || continue
   set -- $($BB cat $C/$f); [ "$2" = "$bid" ] && kill $1 2>/dev/null

@@ -1,5 +1,5 @@
 # zip에 넣을, 이 폴더 밖 파일: <zip 안 경로> <md5> <권한> <출처>   (tools/mkpkg.py 참고)
 bin/88x2bu.ko 4365323f5141ead1714a8c08207b9788 644 prebuilt
-bin/bridge.awk 356898a593d77c05adb6354955e95e79 644 git:bridge-v0.6.2
+bin/bridge.awk 28ce2718a2ec4390fa5800281bdf1f72 644 git:bridge-v0.6.4r2
 bin/hubunlock.ko 2513985ca42ee60018c95a744d3f26e1 644 prebuilt
 bin/udpsend 3a0c677f21011bed241b9a131c9c29e1 755 prebuilt

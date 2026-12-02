@@ -23,7 +23,7 @@ toast_once() {
 
 # 설정 읽기: /data/nemesis/dn8/config (key=value). 없거나 빈 값은 기본값.
 cfg_load() {
-  ENABLED=1; REMOTE=1; SCHOOL_CAP=40; UNKNOWN_LIMIT=0; COMMA_IP=auto; DEBUG=0; FILL=1; FILL_MAX=60; TILES=/data/nemesis/dn8/tiles; HUB=1
+  ENABLED=1; REMOTE=1; SCHOOL_CAP=40; UNKNOWN_LIMIT=0; COMMA_IP=auto; DEBUG=0; FILL=1; FILL_MAX=60; TILES=/data/nemesis/dn8/tiles; HUB=1; CONFLICT=chain
   [ -f $C/config ] || return 0
   while IFS='=' read _k _v; do
     _v=${_v%%#*}; _v=$(echo $_v)
@@ -38,6 +38,7 @@ cfg_load() {
       fill_max) [ -n "$_v" ] && FILL_MAX=$_v ;;
       tiles) [ -n "$_v" ] && TILES=$_v ;;
       hub) [ -n "$_v" ] && HUB=$_v ;;
+      conflict) [ -n "$_v" ] && CONFLICT=$_v ;;
     esac
   done < $C/config
 }

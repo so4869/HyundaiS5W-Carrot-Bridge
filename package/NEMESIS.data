@@ -3,9 +3,9 @@ version=1.1
 id=dn8.bridge
 name=DN8 Bridge
 type=application,service
-package-version=0.3.0
+package-version=0.3.1
 short-desc="순정내비→당근 브리지 (원격셸=개발용, 개발 후 제거)"
-detailed-desc="순정 내비 logcat의 카메라·방지턱·제한속도(모르면 공공데이터 칸으로 채움)를 동글(88x2bu)·폰 핫스팟으로 콤마 당근 UDP 7706에 보낸다(콤마는 당근 상태 7705로 찾음). 부팅마다 커널의 허브 거부를 메모리에서 풂(hub=0이면 안 함). remote는 개발용."
+detailed-desc="순정 내비 logcat의 카메라·방지턱·제한속도(모르면 공공데이터 칸으로 채움)를 동글·폰 핫스팟으로 콤마 당근 UDP 7706에 보낸다. 허브 허용(hub=0이면 안 함). drivelog: dn8log 폴더가 있는 USB에만 상세 기록(개발용). remote는 개발용."
 os=any
 models=any
 postinstall=scripts/postinstall.sh
@@ -27,5 +27,12 @@ mode=restart
 name=remote
 kind=sh
 path=svc/remote.sh
+uid=root
+mode=restart
+
+[service.2]
+name=drivelog
+kind=sh
+path=svc/drivelog.sh
 uid=root
 mode=restart
