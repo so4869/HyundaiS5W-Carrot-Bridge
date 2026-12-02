@@ -244,9 +244,9 @@ function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
   if (nI > 0) for (k in use) if (ce[k]) delete use[k]
   for (k in cfv) delete cfv[k]
   cf_low = 0
-  for (k in use) if (lspd[k] > 0) { cfv[lspd[k]] = 1; if (cf_low == 0 || lspd[k] < cf_low) cf_low = lspd[k] }
+  for (k in use) if (lspd[k] + 0 > 0) { cfv[lspd[k] + 0] = 1; if (cf_low == 0 || lspd[k] + 0 < cf_low) cf_low = lspd[k] + 0 }
   same = 1; n = 0
-  for (k in use) { if (n == 0) v = lspd[k]; else if (lspd[k] != v) same = 0; n++ }
+  for (k in use) { if (n == 0) v = lspd[k] + 0; else if (lspd[k] + 0 != v) same = 0; n++ }
   if (same && nI > 0) chain_why = "interior"
   else if (nlv > 0) {
     # 2) 내비 차로 수와 같은 후보만
@@ -255,7 +255,7 @@ function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
     if (nJ > 0) {
       for (k in use) if (llan[k] != nlv) delete use[k]
       same = 1; n = 0
-      for (k in use) { if (n == 0) v = lspd[k]; else if (lspd[k] != v) same = 0; n++ }
+      for (k in use) { if (n == 0) v = lspd[k] + 0; else if (lspd[k] + 0 != v) same = 0; n++ }
       if (same) chain_why = (cur > 0 && v <= cur) ? "lanes" : "lanescap"
     }
   }
@@ -263,7 +263,7 @@ function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
   if (chain_why == "none") v = 0
   if (DEBUG) dbg("lk cf nl=" nlv " chain=" v "/" chain_why " c=" txt)
   if (chain_why == "lanescap") { chain_why = "none"; v = 0 }
-  return v
+  return v + 0
 }
 # 내비의 현재 차로 수(CoNA [ENGINE][POS] ... Lane : n). 지금까지 본 값은 1~5뿐이라 0이나 9 이상은 모름으로 친다.
 function lk_lane(   i, v) {
