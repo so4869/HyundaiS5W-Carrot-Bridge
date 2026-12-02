@@ -29,7 +29,8 @@
 #   B6: SSD가 사라지거나 쓰기가 멈추거나 logcat이 끝나면, 그 일마다 한 번 커널 줄(usb|hub|scsi|sd?|FAT|reset|over-current|error)
 #      마지막 60줄을 uptime과 함께 이 서비스 로그(/data)에 남긴다.
 #   A3(12-02): 시작할 때 예전 기록기 logcat(업데이트·재시작 전 것)을 찾아 끝낸다(예전엔 pid 파일만 지워 고아가 남을 수 있었다).
-#      빠지면(마운트 해제) 조용히 멈춤. 알림은 부팅당 한 번 "주행 기록 시작 → SSD".
+#      빠지면(마운트 해제) 멈춤. r9(12-02): 기록을 시작할 때마다 어디에 쓰는지 알림("주행 기록 → SSD" / "주행 기록 → 헤드유닛 (SSD 없음)"),
+#      SSD가 빠져 기록을 멈출 때(drivelog_internal=0)도 알림. SSD를 꽂고 뺄 때마다 바뀐 곳이 뜬다(예전엔 부팅당 한 번, SSD만).
 #   G8(12-01 결정) 자동 지우기 없음. 볼륨의 남은 공간이 전체의 5% 아래면 기록만 멈추고(drivelog=full) 아무것도 지우지 않는다.
 #      공간이 다시 생기면(PC로 백업하고 지우면) 새 세션으로 이어서 기록.
 #   내부 기록 옮기기(12-01 결정): SSD가 있으면 헤드유닛 안에 쌓인 브리지 기록·통계를 SSD로 옮기고, md5가 같은 것을 확인한 뒤에만
@@ -224,7 +225,7 @@ dl_cfg() {
   case "$DL_INT_MB" in ''|*[!0-9]*) DL_INT_MB=256 ;; esac
 }
 
-SES=; VOL=; MODE=; LSZ=; LGROW=0; RETRY=0; TOASTED=0; FULLTOAST=0; T=0; RP=; SEQ=
+SES=; VOL=; MODE=; LSZ=; LGROW=0; RETRY=0; FULLTOAST=0; T=0; RP=; SEQ=
 dl_seq() {   # 다음 세션 번호(6자리). 파일이 없거나 깨졌으면 1부터. 차의 sh는 32비트지만 세션 수라 넘칠 일 없음
   _s=$($BB cat $SEQF 2>/dev/null); case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
   _s=$(( $($BB expr "$_s" + 0) + 1 )); [ $_s -gt 999999 ] && _s=1
@@ -248,6 +249,7 @@ while :; do
     if [ "$DL_INT" = 1 ]; then _v=$INT; _mode=int; mkdir -p $INT 2>/dev/null
     else
       [ -n "$SES" ] && [ "$MODE" = ssd ] && dl_kcap "SSD volume gone"
+      [ -n "$SES" ] && toast "주행 기록 중지 — SSD 없음"
       { dl_alive || [ -n "$SES" ]; } && dl_stop "volume gone or no dn8log"; sleep 10; continue
     fi
   fi
@@ -282,7 +284,7 @@ while :; do
     state_set drivelog "on $SES"
     $BB grep -q '^fault=drivelog-stalled$' $C/state && state_set fault ""
     blog "drivelog: recording ($MODE) to $SES (tags: $DL_TAGS +dn8log, logcat | split ${DL_CHUNK_MB}MB files)"
-    [ $TOASTED = 0 ] && [ $MODE = ssd ] && { TOASTED=1; toast "주행 기록 시작 → SSD"; }
+    if [ $MODE = ssd ]; then toast "주행 기록 → SSD"; else toast "주행 기록 → 헤드유닛 (SSD 없음)"; fi   # r9: 시작할 때마다
     [ $MODE = ssd ] && dl_migrate
   fi
   # 기록 중: 지금 파일(split이 쓰는 마지막 파일)의 이름이나 크기가 바뀌는지
