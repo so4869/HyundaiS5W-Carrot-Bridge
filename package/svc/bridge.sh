@@ -151,7 +151,17 @@ stock_wifi_on() { loaded bcmdhd || [ "$(settings get global wifi_on 2>/dev/null)
 ifx() { $BB cat /sys/class/net/wlan0/ifindex 2>/dev/null; }
 oper() { $BB cat /sys/class/net/wlan0/operstate 2>/dev/null; }
 fwidle() { [ "$($BB cat $RP/fwstate 2>/dev/null | $BB tr -d ' \n')" = "fwstate=0x8" ]; }
-wpa_stop() { pidfile_kill $C/wpa.pid wpa_supplicant; }
+# r8: 멈췄거나(STOP) 신호 처리가 걸린 wpa_supplicant는 TERM으로 안 죽는다. 예전엔 pid 파일만 지워서 옛 것이 ctrl 소켓을 쥔 채
+# 새 것이 떠 PING이 계속 실패했다(12-02 차 SIGSTOP 시험: 옛 것이 풀릴 때까지 회복 못 함). → 3초 기다려도 남아 있으면 KILL
+wpa_stop() {
+  pidfile_alive $C/wpa.pid wpa_supplicant || { $BB rm -f $C/wpa.pid; return 0; }
+  _wsp=$_pid; kill $_wsp 2>/dev/null; _wsi=0
+  while $BB grep -q wpa_supplicant /proc/$_wsp/cmdline 2>/dev/null && [ $_wsi -lt 6 ]; do $BB usleep 500000; _wsi=$((_wsi + 1)); done
+  if $BB grep -q wpa_supplicant /proc/$_wsp/cmdline 2>/dev/null; then
+    kill -9 $_wsp 2>/dev/null; blog "link: wpa_supplicant $_wsp did not end on TERM in 3s -> KILL"
+  fi
+  $BB rm -f $C/wpa.pid
+}
 # 0.3.3(12-02 실차): busybox killall udhcpc는 아무것도 못 끝낸다(프로세스 이름이 busybox). 그래서 링크를 다시 시작할 때마다
 # 옛 udhcpc가 쌓였고(3개 확인), 핫스팟이 다시 켜져도 bound 상태의 옛 것이 T1(30분)까지 DHCP를 안 보내 "붙었는데 IP 없음"이 됐다.
 # 이제 명령줄로 우리 것(udhcpc -i wlan0 ... 우리 dhcp.sh)만 골라 끝낸다. DHK = 끝낸 개수.
