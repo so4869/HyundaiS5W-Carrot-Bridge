@@ -17,9 +17,15 @@ grep -q '^drivelog=' $F || echo 'drivelog=1         # 1이면 맨 위에 dn8log 
 grep -q '^drivelog_internal=' $F || echo 'drivelog_internal=0  # 1이면 SSD가 없을 때 헤드유닛 안(/data/nemesis/dn8/dlint, 256MB 돌려 쓰기)에 상세 기록, SSD가 꽂히면 옮김' >> $F
 grep -q '^hub=' $F || echo 'hub=1              # 1이면 부팅마다 커널의 허브 거부를 메모리에서 풀어 허브를 쓸 수 있게 함(0 = 끔, 동글은 헤드유닛에 바로)' >> $F
 grep -q '^conflict=' $F || echo 'conflict=chain     # 같은 방향에 제한이 다른 링크가 겹칠 때: chain(끝점 후보 빼기, 차로 수는 유지·낮출 때만, 못 정하면 가장 낮은 후보로 내림) / legacy(모름)' >> $F
+grep -q '^driver_md5=' $F || echo 'driver_md5=        # 비우면 패키지 드라이버 md5로 확인. 드라이버 파일(bin/88x2bu.ko)만 바꿔 끼울 때 그 md5(32자리 소문자)를 적는다' >> $F
+grep -q '^ap=' $F || echo 'ap=0               # 0.4.0은 0으로 설치(P3: 단계로 켬). 1이면 동글에 AP를 띄워 당근이 핫스팟 없이 붙게 함(AP 대역 192.168.77.0/24 <-> 핫스팟 대역 늘 통함). 0 = 끔' >> $F
+grep -q '^ap_channel=' $F || echo 'ap_channel=149     # 핫스팟에 한 번도 안 붙은 채 AP를 띄울 때의 채널(붙어 있으면 그 채널, 아니면 마지막 핫스팟 채널. 칩이 하나)' >> $F
+grep -q '^ap_fwd=' $F || echo 'ap_fwd=tcp:22 tcp:5001 tcp:7000 tcp:7709 tcp:7710 tcp:7712 tcp:7713 udp:7706 icmp   # 핫스팟 쪽 기기(휴대폰·PC)가 유닛의 핫스팟 주소로 오면 당근으로 넘길 것. 기본 = 당근이 연 포트(12-02 확인: ssh 22, 5001, 웹 7000, 7709/7710/7712/7713) + 받기 udp 7706 + 핑. all = 하나도 남김없이 전부(원격 셸 2323 포함)' >> $F
+# AP 이름·비밀번호(/data/nemesis/wifi/ap.conf: ssid=, psk=)는 패키지에 없다(P1). 사용자가 차에서 한 번 넣는다. 없으면 AP는 no-conf로 기다린다.
+[ -f /data/nemesis/wifi/ap.conf ] && chmod 600 /data/nemesis/wifi/ap.conf
 # 0.2.7~0.2.8의 comma_kick(TCP 7712용)은 UDP로 옮기며 없어짐: 설정 줄도 지운다
 sed -i '/^comma_kick=/d' $F 2>/dev/null || /system/bin/busybox sed -i '/^comma_kick=/d' $F
-chmod 755 /data/nemesis/apps/dn8.bridge/svc/*.sh /data/nemesis/apps/dn8.bridge/bin/*.sh /data/nemesis/apps/dn8.bridge/bin/udpsend 2>/dev/null
+chmod 755 /data/nemesis/apps/dn8.bridge/svc/*.sh /data/nemesis/apps/dn8.bridge/bin/*.sh /data/nemesis/apps/dn8.bridge/bin/udpsend /data/nemesis/apps/dn8.bridge/bin/wpactl 2>/dev/null
 # 0.2.x 때 시험으로 돌린 v0.6.1 그림자 실행은 0.3.0과 함께 끝낸다(E4): 프로세스와 파일(/data/local/tmp/dn8shadow) 정리
 if [ -f /data/local/tmp/dn8shadow/pid ]; then kill $(cat /data/local/tmp/dn8shadow/pid) 2>/dev/null; fi
 for _p in $(/system/bin/busybox grep -s -l "dn8[s]hadow" /proc/[0-9]*/cmdline 2>/dev/null | /system/bin/busybox cut -d/ -f3); do kill $_p 2>/dev/null; done

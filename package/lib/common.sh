@@ -24,6 +24,9 @@ toast_once() {
 # 설정 읽기: /data/nemesis/dn8/config (key=value). 없거나 빈 값은 기본값.
 cfg_load() {
   ENABLED=1; REMOTE=1; SCHOOL_CAP=40; UNKNOWN_LIMIT=0; COMMA_IP=auto; DEBUG=0; FILL=1; FILL_MAX=60; TILES=/data/nemesis/dn8/tiles; HUB=1; CONFLICT=chain
+  # 0.4.0: driver_md5 = 동글 드라이버(bin/88x2bu.ko) md5를 설정으로 바꿈(빈 값 = 패키지 기본). ap* = 동글 AP
+  # (AP 이름·비밀번호는 여기 말고 /data/nemesis/wifi/ap.conf: 설정은 기록기 info.txt로 복사되므로)
+  DRIVER_MD5=; AP=0; AP_CH=149; AP_FWD="tcp:22 tcp:5001 tcp:7000 tcp:7709 tcp:7710 tcp:7712 tcp:7713 udp:7706 icmp"
   [ -f $C/config ] || return 0
   while IFS='=' read _k _v; do
     _v=${_v%%#*}; _v=$(echo $_v)
@@ -39,14 +42,32 @@ cfg_load() {
       tiles) [ -n "$_v" ] && TILES=$_v ;;
       hub) [ -n "$_v" ] && HUB=$_v ;;
       conflict) [ -n "$_v" ] && CONFLICT=$_v ;;
+      driver_md5) DRIVER_MD5=$_v ;;
+      ap) [ -n "$_v" ] && AP=$_v ;;
+      ap_channel) [ -n "$_v" ] && AP_CH=$_v ;;
+      ap_fwd) [ -n "$_v" ] && AP_FWD=$_v ;;
     esac
   done < $C/config
 }
 
 # 상태 파일: 브리지 → 원격 셸, 사람이 볼 때. key=value 몇 줄.
+# r6: 서비스 4개(+bridge 안의 하위 셸)가 같은 state.tmp에 동시에 쓰다 서로 덮어 키가 통째로 사라졌다(12-02 차, ap=1에서 ap.sh가 5초마다 씀).
+# → 잠금(mkdir은 원자적)으로 한 번에 하나만 쓰고, 임시 파일은 쓰는 쪽마다 다른 이름.
+# r7: 잠금은 /dev(부팅 때 비워짐). 약 5초에 한 번만 죽은 잠금을 치우고, 약 10초가 되면 잠금 없이 쓰고 나온다(절대 멈추지 않음).
+#   잠금 없이 쓴 경우에는 남의 잠금을 지우지 않는다.
+# 변수는 _ss*만 쓴다(전엔 _f를 덮어 부른 쪽 값이 바뀌었음. 예: bridge.sh 업데이트 표시 정리 뒤 rm -f $_f가 상태 파일을 지움)
 state_set() {
-  _f=$C/state; touch $_f
-  $BB grep -v "^$1=" $_f > $_f.tmp 2>/dev/null; echo "$1=$2" >> $_f.tmp; mv $_f.tmp $_f
+  _ssf=$C/state; _ssl=/dev/.dn8-state.lock; _ssi=0; _ssh=1
+  while ! $BB mkdir $_ssl 2>/dev/null; do
+    _ssi=$((_ssi + 1))
+    [ $_ssi -eq 50 ] && $BB rmdir $_ssl 2>/dev/null
+    [ $_ssi -ge 100 ] && { _ssh=0; break; }
+    $BB usleep 100000
+  done
+  _sst=$_ssf.tmp.$$.$RANDOM; touch $_ssf
+  $BB grep -v "^$1=" $_ssf > $_sst 2>/dev/null; echo "$1=$2" >> $_sst; mv $_sst $_ssf
+  [ $_ssh = 1 ] && $BB rmdir $_ssl 2>/dev/null
+  return 0
 }
 state_get() { $BB sed -n "s/^$1=//p" $C/state 2>/dev/null | $BB head -1; }
 

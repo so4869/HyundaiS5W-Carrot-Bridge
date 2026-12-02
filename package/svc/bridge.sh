@@ -7,7 +7,18 @@
 RP=/proc/net/rtl88x2bu/wlan0
 SV=$RP/survey_info
 KO=$P/bin/88x2bu.ko
-KO_MD5=4365323f5141ead1714a8c08207b9788
+# 0.4.0: AP를 같이 쓰는 드라이버(일부 업데이트). 설정 driver_md5=<32자리>가 있으면 그 값으로 확인한다
+# (드라이버 파일만 바꿔 끼울 때). 형식이 틀린 값은 쓰지 않고 패키지 기본값으로 확인한다.
+KO_MD5=6bdd95e6fbbac2f2f9659233dd74e401
+ko_md5() {   # → KM (로그가 섞이지 않게 $( )로 부르지 않는다)
+  KM=$KO_MD5
+  [ -z "$DRIVER_MD5" ] && return 0
+  case "$DRIVER_MD5" in
+    *[!0-9a-f]*) ;;
+    *) [ ${#DRIVER_MD5} = 32 ] && { KM=$DRIVER_MD5; return 0; } ;;
+  esac
+  blog "driver: config driver_md5 is not 32 lowercase hex -> using the package md5"
+}
 AWK=$P/bin/bridge.awk
 # 0.3.2(12-02 실차): 업데이트 뒤 새 서비스가 살아 있는 예전 파이프(예전 awk·예전 설정)를 그대로 물려받아 주행 내내 돈 일이 있었다.
 # 그래서 파이프를 띄울 때 "패키지 버전 + awk·udpsend 파일 md5 + awk에 넘기는 설정"을 pipe.sig에 적고(A1),
@@ -15,6 +26,7 @@ AWK=$P/bin/bridge.awk
 # 업데이트(awk가 바뀜)와 설정 바꾸기(debug, tiles, conflict 등) 모두 다음 고리(약 2초)에 반영된다.
 AWK_MD5=$($BB md5sum $AWK 2>/dev/null | $BB cut -c1-32)
 UDP_MD5=$($BB md5sum $P/bin/udpsend 2>/dev/null | $BB cut -c1-32)
+WPC_MD5=$($BB md5sum $P/bin/wpactl 2>/dev/null | $BB cut -c1-32)   # 링크 도우미(파이프와 무관): state wpactl과 시작 로그에
 PKGV=$($BB grep -s '^package-version=' $P/NEMESIS.data | $BB cut -d= -f2)
 
 blog "start pid $$ boot $(bootid) uptime $(up)"
@@ -61,7 +73,8 @@ ensure_driver() {
   loaded 88x2bu && return 0
   [ $DRV_SKIP = 1 ] && return 1
   drv_guard_check || { DRV_SKIP=1; return 1; }
-  [ "$($BB md5sum $KO 2>/dev/null | $BB awk '{print $1}')" = "$KO_MD5" ] || { blog "driver: md5 mismatch"; DRV_SKIP=1; return 1; }
+  ko_md5
+  [ "$($BB md5sum $KO 2>/dev/null | $BB awk '{print $1}')" = "$KM" ] || { blog "driver: md5 mismatch (want $KM$([ "$KM" != $KO_MD5 ] && echo ' from config'))"; DRV_SKIP=1; return 1; }
   usbfs_guard || { blog "driver: usbfs guard not armed yet -> not loading"; return 1; }
   # R5(11-30): 순정 USB 서비스가 동글에 AOA(액세서리 모드) 요청을 보냈는지. 개수와 첫 시각만.
   _aoa=$(logcat -d -v time 2>/dev/null | $BB grep -E 'startAccessory|locateGoogleDevice|UsbAccesory|UsbTransport : init|mUsbTransport.init\(\) ret')
@@ -194,8 +207,10 @@ dh_events() {   # dhcp.sh가 쓴 일을 로그로(내용은 IP뿐)
   while read _l; do blog "dhcp: $_l"; done < $W/dhcp-events.txt
   $BB rm -f $W/dhcp-events.txt
 }
+# 0.4.0: AP(kpp0)가 떠 있으면 wlan0 down/up은 같은 칩의 AP까지 흔들 수 있어 HUP만 쓴다
+ap_on() { [ -s /dev/.dn8-ap ]; }
 kick() {   # $1 = hup | updown
-  if [ "$1" = hup ]; then pidfile_alive $C/wpa.pid wpa_supplicant && kill -HUP ${_pid}; blog "link: SIGHUP"
+  if [ "$1" = hup ] || ap_on; then pidfile_alive $C/wpa.pid wpa_supplicant && kill -HUP ${_pid}; blog "link: SIGHUP"
   else $BB ifconfig wlan0 down 2>/dev/null; sleep 2; $BB ifconfig wlan0 up 2>/dev/null; blog "link: wlan0 down/up"; fi
 }
 v6off() {
@@ -213,6 +228,7 @@ link_start() {
     return 1
   fi
   write_dhcp_sh
+  SLOW=; SW=
   /system/bin/wpa_supplicant -D nl80211 -i wlan0 -c $W/wpa.conf > /dev/null 2>&1 &
   echo "$! $(bootid)" > $C/wpa.pid
   sleep 3
@@ -220,8 +236,52 @@ link_start() {
   kick hup; sleep 15
   fwidle && [ "$(oper)" != up ] && kick updown
   LK=$(up)
+  # PING은 띄운 지 약 18초 뒤(위 3+15초). 그래도 제어 소켓이 늦게 생길 수 있어 1초 간격 3번까지 해 보고 fail로 적는다(r2 검토 1)
+  WCLI_OK=; _w=fail; _i=0
+  while [ -x $WPACLI ] && [ $_i -lt 3 ]; do
+    [ "$(wcli PING)" = PONG ] && { WCLI_OK=1; _w=ok; break; }
+    _i=$((_i + 1)); [ $_i -lt 3 ] && sleep 1
+  done
+  state_set wpactl "$_w $WPC_MD5"; blog "link: wpactl PING $_w"
   return 0
 }
+# 0.4.0 찾기 규칙(12-02): AP가 떠 있고 핫스팟이 없으면, 동글이 잡힌 뒤 3분은 지금처럼 찾고 그 뒤로는 1분에 한 번만 찾는다
+# (찾는 동안 같은 칩의 AP가 0.1~0.6초씩 밀림, 12-02 실측). 빨리 붙이려면 허브에서 동글을 다시 꽂으면 된다(3분이 다시 시작).
+# 방법: DISCONNECT로 스스로 찾기를 멈추고, 1분마다 RECONNECT(찾고 붙기), 15초 안에 못 붙으면 다시 DISCONNECT.
+# 유닛에는 wpa_cli가 없다(11-28 수집에서 이미 확인: wpa_cli·iw·iwlist 없음) → bin/wpactl(우리 도우미)이 제어 소켓에 직접 보낸다.
+#   보내는 명령은 PING·DISCONNECT·RECONNECT뿐, 명령마다 2초 제한, 답 내용은 찍지 않는다(PONG/OK/FAIL 한 단어).
+#   실패하면(답 없음·다른 답) wpa_supplicant가 DISCONNECT로 멈춘 채 남았을 수 있다(SIGHUP이 그 상태를 푸는지는 모름).
+#   그래서 wpa_supplicant를 끝내고 다음 고리에서 새로 띄운다(link_start: 새 프로세스는 스스로 찾음, PING도 다시 해서 도우미를 다시 쓸지 정함).
+#   느린 찾기 중 AP가 꺼질 때도 RECONNECT가 안 되면 같은 길(12-02 조건 2: 도우미가 고리를 붙잡지 않고 지금 길로).
+WPACLI=$P/bin/wpactl
+wcli() { $WPACLI $W/ctrl wlan0 "$1" 2>/dev/null; }
+wpa_restart() {   # $1 = 이유
+  SLOW=; SW=; WCLI_OK=; state_set wpactl "fail $WPC_MD5"
+  blog "scan: $1 -> restarting wpa_supplicant (normal search)"; wpa_stop
+}
+slow_off() {   # $1 = 이유. 느린 찾기를 끝내고 스스로 찾기를 되살린다
+  [ -n "$SLOW" ] || return 0
+  [ "$(wcli RECONNECT)" = OK ] || { wpa_restart "$1, RECONNECT failed"; return 0; }
+  SLOW=; SW=; blog "scan: $1 -> normal search again"
+}
+wsend() {   # $1 = DISCONNECT|RECONNECT
+  [ "$(wcli $1)" = OK ] && return 0
+  wpa_restart "wpactl $1 failed"; return 1
+}
+scan_slow() {
+  if [ -z "$SLOW" ]; then
+    SLOW=1; SW=; LK=$(up)
+    wsend DISCONNECT || return 0
+    blog "scan: no hotspot ${SLOWAFTER}s after the dongle came up and the AP is on -> one search per minute (replug the dongle to search fast)"
+    return 0
+  fi
+  if [ -n "$SW" ]; then
+    [ $(( $(up) - SW )) -ge 15 ] && { SW=; wsend DISCONNECT; }
+  elif [ $(( $(up) - LK )) -ge 60 ]; then
+    LK=$(up); SW=$(up); wsend RECONNECT
+  fi
+}
+SLOWAFTER=180
 
 # ---------- 콤마 ----------
 # UDP라 연결이 없다 → 당근이 죽은 옛 연결을 붙들고 새 연결을 안 읽는 일(TCP 7712, 11-30 차에서 두 번)이 없다.
@@ -398,7 +458,60 @@ for _f in /data/nemesis/dn8.updating /dev/.dn8-updating; do
   blog "FAULT: stale update flag $_f removed"; state_set fault stale-update-flag; rm -f $_f
 done
 STATE=; BACKOFF=5; LASTLOG=
-say() { [ "$1" != "$LASTLOG" ] && { blog "$1"; LASTLOG=$1; }; state_set bridge "$2"; }
+# 0.4.0: 셋째 인자 = 상태 키(기본 bridge). 핫스팟 쪽은 link(파이프가 AP로 도는 동안 bridge=를 덮지 않게)
+say() { [ "$1" != "$LASTLOG" ] && { blog "$1"; LASTLOG=$1; }; state_set ${3:-bridge} "$2"; }
+
+# 0.4.0: 핫스팟(wlan0) 일과 브리지 파이프를 나눴다. 당근이 동글 AP(kpp0)에 붙어 있으면 핫스팟이 없어도 파이프가 돈다.
+# link_step = 핫스팟 접속 한 번 보기(예전 고리의 continue는 return, 다음 고리까지 쉴 초는 LSLEEP).
+link_step() {
+  LSLEEP=2
+  # wifi.conf가 없거나 틀리면 60초 뒤 다시(그동안 AP 쪽 파이프는 계속)
+  [ -n "$LRETRY" ] && [ $(up) -lt $LRETRY ] && return 0
+  LRETRY=
+  if [ "$(ifx)" != "$IFX" ] || ! pidfile_alive $C/wpa.pid wpa_supplicant; then
+    say "dongle present (ifindex $(ifx)) -> joining hotspot" joining link
+    link_start || { LRETRY=$(( $(up) + 60 )); IFX=; return 0; }
+  fi
+  # wlan0이 뜬 뒤 60초 버티면 연속 실패 표시를 지운다
+  [ -f $C/insmod.trying ] && [ $(( $(up) - ${LK:-0} )) -ge 60 ] && $BB grep -qv '^skip' $C/insmod.trying && $BB rm -f $C/insmod.trying
+  if [ "$(oper)" != up ]; then
+    say "hotspot not joined" not-joined link; state_set ip ""; [ -n "$IP" ] && WDOWN=1   # 붙어서 IP가 있던 링크가 끊김
+    # 느린 찾기 중에 AP가 꺼지면(ap=0으로 바꿈, AP 실패) DISCONNECT로 멈춰 둔 찾기를 RECONNECT로 되살린다
+    [ -n "$SLOW" ] && ! ap_on && slow_off "AP is off"
+    if ap_on && [ -n "$WCLI_OK" ] && [ $(( $(up) - BOUND )) -ge $SLOWAFTER ]; then
+      scan_slow
+    # 연결 중이 아닐 때만 다시 검색을 건다(60초 간격, HUP과 down/up 번갈아; AP가 떠 있으면 HUP만)
+    elif [ $(( $(up) - ${LK:-0} )) -ge 60 ]; then LK=$(up); KN=$(( ${KN:-0} + 1 )); [ $((KN % 2)) = 1 ] && kick hup || kick updown; fi
+    LSLEEP=3; return 0
+  fi
+  [ -n "$SLOW" ] && { SLOW=; SW=; blog "scan: hotspot found -> normal search again"; }
+  # 짧게 끊겼다 붙어 위의 "안 붙음"을 못 본 경우: 커널의 carrier_changes 수가 바뀌었으면 다시 붙은 것으로 본다(없는 커널이면 건너뜀)
+  _cc=$($BB cat /sys/class/net/wlan0/carrier_changes 2>/dev/null)
+  [ -n "$_cc" ] && [ -n "$LCC" ] && [ "$_cc" != "$LCC" ] && [ -n "$IP" ] && WDOWN=1
+  LCC=$_cc
+  # 0.3.3: 핫스팟에 다시 붙었으면(끊김 → 붙음) 옛 udhcpc를 끝내고 옛 주소를 지운 뒤 새로 받는다(대역이 바뀐 재시작도 같은 길)
+  if [ -n "$WDOWN" ]; then
+    WDOWN=; dh_stop; $BB ifconfig wlan0 0.0.0.0 2>/dev/null; IP=
+    blog "link: hotspot rejoined -> fresh DHCP (stopped $DHK old udhcpc)"; LASTLOG=
+  fi
+  # IP: udhcpc를 계속 띄워 두면 표준대로 스스로 연장한다
+  if ! pidfile_alive $C/udhcpc.pid udhcpc; then
+    dh_kill; [ $DHK -gt 0 ] && blog "udhcpc: stopped $DHK leftover before starting"
+    $BB rm -f $W/lease
+    $BB udhcpc -f -i wlan0 -H SonataIptime -s $W/dhcp.sh > /dev/null 2>&1 &
+    echo "$! $(bootid)" > $C/udhcpc.pid
+    _t=0; while [ $_t -lt 20 ] && [ ! -s $W/lease ]; do sleep 1; _t=$((_t+1)); done
+  fi
+  dh_events
+  if [ ! -s $W/lease ]; then IP=; say "joined, waiting for IP" no-ip link; state_set ip ""; LSLEEP=5; return 0; fi
+  set -- $($BB cat $W/lease)
+  if [ "$1" != "$IP" ]; then
+    IP=$1; R=$2; LASTLOG=
+    blog "ip $IP (router $R)"; state_set ip $IP; state_set link joined
+    sleep 10; v6off
+  fi
+  return 0
+}
 
 while :; do
   cfg_load
@@ -408,7 +521,8 @@ while :; do
   if [ ! -e /sys/class/net/wlan0 ]; then
     # 동글이 빠짐: 우리 프로세스 정리(가드·드라이버는 그대로), 다시 꽂히면 처음부터 접속
     # UDP 파이프는 그대로 둔다(F1): 0.0.0.0에 묶인 소켓이라 다시 만들 것이 없고, 링크가 없는 동안은 보내기 오류로 세기만 한다
-    [ -n "$IFX" ] && { wpa_stop; dh_stop; IFX=; IP=; blog "dongle gone (bridge pipe keeps running)"; }
+    # 0.4.0: BOUND도 비운다 → 다시 꽂으면 "3분은 지금처럼 찾기"가 다시 시작
+    [ -n "$IFX" ] && { wpa_stop; dh_stop; IFX=; IP=; BOUND=; SLOW=; SW=; blog "dongle gone (bridge pipe keeps running)"; }
     say "waiting for the dongle" no-dongle; state_set ip ""
     # 꽂혀 있는데 안 붙었으면: 10초, 30초, 60초 기다려 보고 소프트웨어로 뺐다 꽂기(R3, 부팅당 3번)
     if _ud=$(dongle_unbound); then
@@ -429,65 +543,33 @@ while :; do
   fi
   # 동글이 있음: 처음이거나 다시 꽂혔으면 접속부터
   [ -z "$BOUND" ] && { BOUND=$(up); enum_note; state_set bound_uptime $BOUND; blog "wlan0 up at uptime $BOUND (replugs $RPN)"; }
-  if [ "$(ifx)" != "$IFX" ] || ! pidfile_alive $C/wpa.pid wpa_supplicant; then
-    say "dongle present (ifindex $(ifx)) -> joining hotspot" joining
-    link_start || { sleep 60; IFX=; continue; }
-  fi
-  # wlan0이 뜬 뒤 60초 버티면 연속 실패 표시를 지운다
-  [ -f $C/insmod.trying ] && [ $(( $(up) - ${LK:-0} )) -ge 60 ] && $BB grep -qv '^skip' $C/insmod.trying && $BB rm -f $C/insmod.trying
-  if [ "$(oper)" != up ]; then
-    say "hotspot not joined" not-joined; state_set ip ""; [ -n "$IP" ] && WDOWN=1   # 붙어서 IP가 있던 링크가 끊김
-    # 연결 중이 아닐 때만 다시 검색을 건다(60초 간격, HUP과 down/up 번갈아)
-    if [ $(( $(up) - ${LK:-0} )) -ge 60 ]; then LK=$(up); KN=$(( ${KN:-0} + 1 )); [ $((KN % 2)) = 1 ] && kick hup || kick updown; fi
-    sleep 3; continue
-  fi
-  # 짧게 끊겼다 붙어 위의 "안 붙음"을 못 본 경우: 커널의 carrier_changes 수가 바뀌었으면 다시 붙은 것으로 본다(없는 커널이면 건너뜀)
-  _cc=$($BB cat /sys/class/net/wlan0/carrier_changes 2>/dev/null)
-  [ -n "$_cc" ] && [ -n "$LCC" ] && [ "$_cc" != "$LCC" ] && [ -n "$IP" ] && WDOWN=1
-  LCC=$_cc
-  # 0.3.3: 핫스팟에 다시 붙었으면(끊김 → 붙음) 옛 udhcpc를 끝내고 옛 주소를 지운 뒤 새로 받는다(대역이 바뀐 재시작도 같은 길)
-  if [ -n "$WDOWN" ]; then
-    WDOWN=; dh_stop; $BB ifconfig wlan0 0.0.0.0 2>/dev/null; IP=
-    blog "link: hotspot rejoined -> fresh DHCP (stopped $DHK old udhcpc)"
-  fi
-  # IP: udhcpc를 계속 띄워 두면 표준대로 스스로 연장한다
-  if ! pidfile_alive $C/udhcpc.pid udhcpc; then
-    dh_kill; [ $DHK -gt 0 ] && blog "udhcpc: stopped $DHK leftover before starting"
-    $BB rm -f $W/lease
-    $BB udhcpc -f -i wlan0 -H SonataIptime -s $W/dhcp.sh > /dev/null 2>&1 &
-    echo "$! $(bootid)" > $C/udhcpc.pid
-    _t=0; while [ $_t -lt 20 ] && [ ! -s $W/lease ]; do sleep 1; _t=$((_t+1)); done
-  fi
-  dh_events
-  if [ ! -s $W/lease ]; then IP=; say "joined, waiting for IP" no-ip; state_set ip ""; sleep 5; continue; fi
-  set -- $($BB cat $W/lease)
-  if [ "$1" != "$IP" ]; then
-    IP=$1; R=$2
-    blog "ip $IP (router $R)"; state_set ip $IP
-    sleep 10; v6off
-  fi
-  # 브리지(UDP 7706): 콤마를 먼저 찾지 않는다(udpsend가 7705에서 찾는다)
-  if ! pipe_alive; then
-    pipe_stop
-    if [ "$PWHY" = changed ]; then
-      # 프로그램이나 설정이 바뀜: 죽은 게 아니니 기다리지 않는다. 남은 awk가 끝나도록(logcat이 닫히면 끝남) 1초만.
-      blog "bridge program or settings changed -> restarting the bridge (was: ${POLD#* }, now: $(pipe_sig | $BB cut -d' ' -f2-))"
-      PSTART=; sleep 1
-    elif [ -n "$PSTART" ]; then
-      _ran=$(( $(up) - PSTART )); PSTART=
-      blog "bridge ended after ${_ran}s, awk rc $($BB cat $C/bridge_awk.rc 2>/dev/null || echo running), udp: $($BB cat $US 2>/dev/null)"
-      [ $_ran -ge 30 ] && BACKOFF=5
-      sleep $BACKOFF; [ $BACKOFF -lt 10 ] && BACKOFF=10
+  link_step
+  # 브리지(UDP 7706): 핫스팟 IP가 있거나 AP가 떠 있으면 돈다. 콤마를 먼저 찾지 않는다(udpsend가 7705에서 찾는다)
+  if [ -n "$IP" ] || ap_on; then
+    if ! pipe_alive; then
+      pipe_stop
+      if [ "$PWHY" = changed ]; then
+        # 프로그램이나 설정이 바뀜: 죽은 게 아니니 기다리지 않는다. 남은 awk가 끝나도록(logcat이 닫히면 끝남) 1초만.
+        blog "bridge program or settings changed -> restarting the bridge (was: ${POLD#* }, now: $(pipe_sig | $BB cut -d' ' -f2-))"
+        PSTART=; sleep 1
+      elif [ -n "$PSTART" ]; then
+        _ran=$(( $(up) - PSTART )); PSTART=
+        blog "bridge ended after ${_ran}s, awk rc $($BB cat $C/bridge_awk.rc 2>/dev/null || echo running), udp: $($BB cat $US 2>/dev/null)"
+        [ $_ran -ge 30 ] && BACKOFF=5
+        sleep $BACKOFF; [ $BACKOFF -lt 10 ] && BACKOFF=10
+      fi
+      $BB rm -f $C/bridge_awk.rc
+      pipe_start
+      say "bridge running -> udp $UDEST:7706 ($([ -n "$IP" ] && echo "hotspot $IP")$([ -n "$IP" ] && ap_on && echo ', ')$(ap_on && echo "AP $($BB cat /dev/.dn8-ap)"))" running
     fi
-    $BB rm -f $C/bridge_awk.rc
-    pipe_start
-    say "bridge running -> udp $UDEST:7706" running
+    # 0.4.0: 파이프가 그대로 살아 있으면 위의 say가 안 불려 상태가 not-joined 등으로 남던 것(0.3.3 주행에서 봄) → 돌고 있음으로 고친다
+    [ "$(state_get bridge)" != running ] && state_set bridge running
+    comma_watch
   fi
-  comma_watch
   # 디버그 파일 상한: 2MB 넘으면 bridge_dbg.old로 옮김(하나만 남김). 약 1분마다 본다.
   DBC=$(( ${DBC:-0} + 1 ))
   if [ $((DBC % 30)) = 0 ] && [ -f $C/bridge_dbg.txt ] && [ "$($BB wc -c < $C/bridge_dbg.txt)" -gt 2000000 ]; then
     $BB mv -f $C/bridge_dbg.txt $C/bridge_dbg.old; blog "debug file over 2 MB -> rotated to bridge_dbg.old"
   fi
-  sleep 2
+  sleep $LSLEEP
 done
