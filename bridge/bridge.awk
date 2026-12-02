@@ -1,4 +1,4 @@
-# dn8-bridge v0.6.4 (2026-12-01): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.6.4r2 (2026-12-02): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #   v0.6: 도로 제한속도 조회(limit.awk v1)를 이 스크립트 안으로 합침. logcat 1개 -> awk 1개 -> nc 1개.
 #   v0.6.1: CPU 줄이기 2건(쓰지 않는 CoNA 줄을 맨 앞에서 버림, 링크 단위 범위 검사) + 도로 제한속도가 바뀔 때 RL_BURST번 보냄.
 #   v0.6.2: UDP 7706용 출력(WRAP=0) + 묶은 칸 파일(TLEVELS) 읽기.
@@ -87,6 +87,9 @@
 #
 # busybox 1.8.1 awk에서 돌게 썼다: gensub·strftime·systime·배열 길이·정규식 반복 횟수 {n}·atan2(차에서 죽음)를 쓰지 않는다.
 # 파일은 getline < 파일 로 읽고, 연 적 없는 파일은 close() 하지 않는다.
+# 수 값 규칙(차의 awk 버그, 2026-12-01 실차): 배열 원소가 한 번이라도 글자로 쓰이면(이어 붙이기, 첨자, in 검사, %s 출력)
+#   그 원소에서 복사해 return으로 내보낸 값이 글자로 비교된다. 그래서 배열에서 꺼낸 값을 return하거나 다른 함수에 넘길 때는
+#   반드시 "+ 0"을 붙인다. 함수 안에서 바로 비교하는 것은 괜찮다.
 
 function br(s, key,   i, r, j) {
   # "key[값]" 꼴. 못 찾으면 "".
@@ -229,7 +232,7 @@ function match_pt(lon, lat, hd,   qx, qy, kx, ky, R, k, j, x1, y1, x2, y2, ax, a
   clear_cand()
   if (bests == 0) { last_why = "unknown-link"; return 0 }
   last_why = "ok " int(bestd + 0.5) "m"
-  return bests
+  return bests + 0
 }
 # 겹친 후보 좁히기. 돌려주는 값 = 남은 후보가 뜻을 같이한 제한(0 = 제한을 모르는 링크), chain_why = interior | lanes | none
 function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
@@ -244,9 +247,9 @@ function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
   if (nI > 0) for (k in use) if (ce[k]) delete use[k]
   for (k in cfv) delete cfv[k]
   cf_low = 0
-  for (k in use) if (lspd[k] > 0) { cfv[lspd[k]] = 1; if (cf_low == 0 || lspd[k] < cf_low) cf_low = lspd[k] }
+  for (k in use) if (lspd[k] + 0 > 0) { cfv[lspd[k] + 0] = 1; if (cf_low == 0 || lspd[k] + 0 < cf_low) cf_low = lspd[k] + 0 }
   same = 1; n = 0
-  for (k in use) { if (n == 0) v = lspd[k]; else if (lspd[k] != v) same = 0; n++ }
+  for (k in use) { if (n == 0) v = lspd[k] + 0; else if (lspd[k] + 0 != v) same = 0; n++ }
   if (same && nI > 0) chain_why = "interior"
   else if (nlv > 0) {
     # 2) 내비 차로 수와 같은 후보만
@@ -255,7 +258,7 @@ function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
     if (nJ > 0) {
       for (k in use) if (llan[k] != nlv) delete use[k]
       same = 1; n = 0
-      for (k in use) { if (n == 0) v = lspd[k]; else if (lspd[k] != v) same = 0; n++ }
+      for (k in use) { if (n == 0) v = lspd[k] + 0; else if (lspd[k] + 0 != v) same = 0; n++ }
       if (same) chain_why = (cur > 0 && v <= cur) ? "lanes" : "lanescap"
     }
   }
@@ -263,7 +266,7 @@ function lk_chain(   k, n, nI, nJ, v, same, nlv, txt) {
   if (chain_why == "none") v = 0
   if (DEBUG) dbg("lk cf nl=" nlv " chain=" v "/" chain_why " c=" txt)
   if (chain_why == "lanescap") { chain_why = "none"; v = 0 }
-  return v
+  return v + 0
 }
 # 내비의 현재 차로 수(CoNA [ENGINE][POS] ... Lane : n). 지금까지 본 값은 1~5뿐이라 0이나 9 이상은 모름으로 친다.
 function lk_lane(   i, v) {
@@ -277,6 +280,7 @@ function clear_cand(   k) { for (k in cand) delete cand[k] }
 # 채택 규칙
 function valid(v) { return v >= 30 && v <= 110 && v % 10 == 0 }
 function on_fix(t, v) {
+  v += 0
   last_fix = t
   if (!valid(v)) {
     cand_v = 0
