@@ -77,7 +77,7 @@ dl_ours() {   # 0 = pid $1이 우리 기록기(logcat 또는 split). 브리지�
 dl_alive() { [ -f $DPID ] && [ -f $DLC ] && dl_ours "$($BB cat $DPID)" && dl_ours "$($BB cat $DLC)"; }
 dl_kcap() {   # B6: $1 = 무슨 일. 그 일마다 한 번 부른다
   blog "drivelog: kernel lines at uptime $(up) ($1):"
-  dmesg 2>/dev/null | $BB grep -iE 'usb|hub|scsi|sd[a-z]|fat|reset|over-current|error' | $BB tail -60 | while read -r _l; do echo "  k $_l"; done
+  dmesg 2>/dev/null | $BB grep -iE 'usb|hub|scsi|sd[a-z]|fat|reset|over-current|error|low_bat|undervolt|brown' | $BB tail -60 | while read -r _l; do echo "  k $_l"; done
 }
 rec_start() {   # 0.3.3: 세션 내내 logcat 하나 | split. RP = split pid(→ $DPID), logcat pid → $DLC
   $BB rm -f $DLC
