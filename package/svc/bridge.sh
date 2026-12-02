@@ -139,7 +139,17 @@ ifx() { $BB cat /sys/class/net/wlan0/ifindex 2>/dev/null; }
 oper() { $BB cat /sys/class/net/wlan0/operstate 2>/dev/null; }
 fwidle() { [ "$($BB cat $RP/fwstate 2>/dev/null | $BB tr -d ' \n')" = "fwstate=0x8" ]; }
 wpa_stop() { pidfile_kill $C/wpa.pid wpa_supplicant; }
-dh_stop() { $BB killall udhcpc 2>/dev/null; $BB rm -f $C/udhcpc.pid $W/lease; }
+# 0.3.3(12-02 실차): busybox killall udhcpc는 아무것도 못 끝낸다(프로세스 이름이 busybox). 그래서 링크를 다시 시작할 때마다
+# 옛 udhcpc가 쌓였고(3개 확인), 핫스팟이 다시 켜져도 bound 상태의 옛 것이 T1(30분)까지 DHCP를 안 보내 "붙었는데 IP 없음"이 됐다.
+# 이제 명령줄로 우리 것(udhcpc -i wlan0 ... 우리 dhcp.sh)만 골라 끝낸다. DHK = 끝낸 개수.
+dh_kill() {
+  DHK=0
+  for _p in $($BB grep -s -l "[u]dhcpc" /proc/[0-9]*/cmdline 2>/dev/null | $BB cut -d/ -f3); do
+    _c=$($BB tr '\0' ' ' < /proc/$_p/cmdline 2>/dev/null)
+    case "$_c" in *udhcpc*"-i wlan0"*"$W/dhcp.sh"*) kill $_p 2>/dev/null && DHK=$((DHK + 1)) ;; esac
+  done
+}
+dh_stop() { dh_kill; $BB rm -f $C/udhcpc.pid $W/lease; }
 write_wpa_conf() {
   # wpa_supplicant은 wifi(1010) 사용자로 돈다 → system:wifi 660, ctrl 폴더는 wifi 소유
   mkdir -p $W/ctrl
@@ -426,14 +436,24 @@ while :; do
   # wlan0이 뜬 뒤 60초 버티면 연속 실패 표시를 지운다
   [ -f $C/insmod.trying ] && [ $(( $(up) - ${LK:-0} )) -ge 60 ] && $BB grep -qv '^skip' $C/insmod.trying && $BB rm -f $C/insmod.trying
   if [ "$(oper)" != up ]; then
-    say "hotspot not joined" not-joined; state_set ip ""
+    say "hotspot not joined" not-joined; state_set ip ""; [ -n "$IP" ] && WDOWN=1   # 붙어서 IP가 있던 링크가 끊김
     # 연결 중이 아닐 때만 다시 검색을 건다(60초 간격, HUP과 down/up 번갈아)
     if [ $(( $(up) - ${LK:-0} )) -ge 60 ]; then LK=$(up); KN=$(( ${KN:-0} + 1 )); [ $((KN % 2)) = 1 ] && kick hup || kick updown; fi
     sleep 3; continue
   fi
+  # 짧게 끊겼다 붙어 위의 "안 붙음"을 못 본 경우: 커널의 carrier_changes 수가 바뀌었으면 다시 붙은 것으로 본다(없는 커널이면 건너뜀)
+  _cc=$($BB cat /sys/class/net/wlan0/carrier_changes 2>/dev/null)
+  [ -n "$_cc" ] && [ -n "$LCC" ] && [ "$_cc" != "$LCC" ] && [ -n "$IP" ] && WDOWN=1
+  LCC=$_cc
+  # 0.3.3: 핫스팟에 다시 붙었으면(끊김 → 붙음) 옛 udhcpc를 끝내고 옛 주소를 지운 뒤 새로 받는다(대역이 바뀐 재시작도 같은 길)
+  if [ -n "$WDOWN" ]; then
+    WDOWN=; dh_stop; $BB ifconfig wlan0 0.0.0.0 2>/dev/null; IP=
+    blog "link: hotspot rejoined -> fresh DHCP (stopped $DHK old udhcpc)"
+  fi
   # IP: udhcpc를 계속 띄워 두면 표준대로 스스로 연장한다
   if ! pidfile_alive $C/udhcpc.pid udhcpc; then
-    $BB killall udhcpc 2>/dev/null; $BB rm -f $W/lease
+    dh_kill; [ $DHK -gt 0 ] && blog "udhcpc: stopped $DHK leftover before starting"
+    $BB rm -f $W/lease
     $BB udhcpc -f -i wlan0 -H SonataIptime -s $W/dhcp.sh > /dev/null 2>&1 &
     echo "$! $(bootid)" > $C/udhcpc.pid
     _t=0; while [ $_t -lt 20 ] && [ ! -s $W/lease ]; do sleep 1; _t=$((_t+1)); done

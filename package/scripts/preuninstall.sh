@@ -11,13 +11,16 @@ if [ -f /dev/.dn8-updating ]; then
   [ $_t -ge 0 ] && [ $_t -le $_u ] && [ $(( _u - _t )) -lt 600 ] && exit 0
 fi
 bid=$($BB cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-# drivelog 서비스의 logcat(pid는 /dev에)
-[ -f /dev/.dn8-drivelog.pid ] && kill $($BB cat /dev/.dn8-drivelog.pid) 2>/dev/null
+# drivelog 서비스의 기록기(split, 0.3.3부터 logcat pid는 따로 .lc에). pid는 /dev에
+for f in /dev/.dn8-drivelog.lc /dev/.dn8-drivelog.pid; do [ -f $f ] && kill $($BB cat $f) 2>/dev/null; done
 for f in bl.pid pipe.pid wpa.pid udhcpc.pid rsh.pid lk.pid; do
   [ -f $C/$f ] || continue
   set -- $($BB cat $C/$f); [ "$2" = "$bid" ] && kill $1 2>/dev/null
 done
-$BB killall udhcpc 2>/dev/null
+# 0.3.3: killall udhcpc는 이름이 busybox라 안 맞았다. 우리 udhcpc(-i wlan0, 우리 dhcp.sh)를 명령줄로 골라 끝낸다
+for p in $($BB grep -s -l "[u]dhcpc" /proc/[0-9]*/cmdline 2>/dev/null | $BB cut -d/ -f3); do
+  case "$($BB tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *udhcpc*"-i wlan0"*"/data/nemesis/wifi/dhcp.sh"*) kill $p 2>/dev/null ;; esac
+done
 sleep 1
 rmmod 88x2bu 2>/dev/null || am broadcast -a com.hkmc.intent.action.TOAST -e com.hkmc.intent.extra.TOAST_MESSAGE "동글 드라이버는 재부팅하면 사라짐" --ez com.hkmc.intent.extra.TOAST_POPUPSHOWING true >/dev/null 2>&1
 for d in /dev/bus/usb/*/*; do [ -d "$d" ] && rmdir "$d" 2>/dev/null; done

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# dn8.bridge / drivelog 서비스 (0.3.2, 개발용 상세 주행 기록, 12-01 제안, 설계 G1~G10, 기록기 B1~B6 12-02).
+# dn8.bridge / drivelog 서비스 (0.3.3, 개발용 상세 주행 기록, 12-01 제안, 설계 G1~G10, 기록기 B1~B6 12-02).
 # 허브 뒤 SSD(USB 저장장치)에 상세 logcat을 바로 기록한다. 저장장치가 없거나 표시 폴더가 없으면 아무것도 기록하지 않는다.
 #   G1 동의 표시: 마운트된 볼륨의 맨 위에 dn8log 폴더가 이미 있을 때만 쓴다(음악·설치용 USB에는 절대 안 씀).
 #   G2 브리지와 완전히 따로: 파이프를 같이 쓰지 않는다. 이 서비스가 멈추거나 죽어도 브리지는 모른다.
@@ -12,7 +12,16 @@
 #      PC에서 끝 표시를 양쪽의 자르는 자리로 쓴다: 묶음 N은 "chunk N-1 end" 다음 줄부터 "chunk N end" 줄까지(tools/dl_join.py).
 #      차에서는 겹침을 지우지 않는다. awk 없음.
 #      30초마다 log -t dn8log "alive <uptime>"(기록기 꼬리표에만 있음, 브리지는 안 봄): 차가 조용해도 파일이 늘어 G7 판정이 확실하다.
-#   G4 세션 폴더: dn8log/<YYYYMMDD-HHMMSS>-<boot_id 앞 8자>/. 같은 부팅에서도 다시 마운트되면 새 세션.
+#   0.3.3(12-02): 위 묶음 바꾸기는 바꿀 때마다 새 logcat이 링 버퍼를 다시 쏟아 1분 동안 CPU 18%(코어 하나)를 썼다.
+#      이제 세션 내내 logcat 하나만 돌리고 busybox split이 파일만 나눈다:
+#      logcat -v threadtime -s <꼬리표> dn8log | busybox split -b <drivelog_chunk_mb>m -a 4 /proc/self/fd/0 <세션>/logcat-   (busybox 1.8.1 split은 "-"를 못 읽음)
+#      → 파일 이름 logcat-aaaa, logcat-aaab, … 이름순으로 그냥 이어 붙이면 끝(겹침·끝 표시 없음, 줄이 파일 경계에서 잘릴 수 있음).
+#      split은 읽은 만큼 바로 쓴다(버퍼를 쥐지 않음). SSD가 사라져 쓰기가 실패하면 split이 끝나고, logcat은 파이프가 닫혀 끝난다.
+#      꼬리표 all이면 logcat -s '*:V' dn8log:V(명령줄에 dn8log가 있어야 우리 것으로 알아본다).
+#      pid: /dev/.dn8-drivelog.pid = split, /dev/.dn8-drivelog.lc = logcat.
+#   0.3.3 세션 이름: <6자리 일련번호>-<YYYYMMDD-HHMMSS>-<boot_id 8자>. 번호는 세션마다 1씩(SSD·내부 같이, $C/drivelog.seq).
+#      부팅 직후 시계가 맞기 전(2015년)에 시작해도 정리·PC 정렬은 번호만 보므로 순서가 맞다.
+#   G4 세션 폴더: dn8log/<번호>-<YYYYMMDD-HHMMSS>-<boot_id 앞 8자>/(0.3.3부터 번호). 같은 부팅에서도 다시 마운트되면 새 세션.
 #   G5 60초마다(그리고 멈출 때) 브리지 기록·디버그·조회 통계·udpsend 상태·한 줄 정보를 세션 폴더로 복사(핫스팟 정보는 절대 안 넣음).
 #      브리지 디버그 파일은 지금처럼 /data에 쓴다(SSD로 돌리지 않음: awk가 줄마다 닫으므로 USB가 멈추면 파이프가 멈춘다).
 #   G6 기록 중 30초마다 sync.
@@ -33,13 +42,15 @@
 #        플래시에 실제로 쓰인 바이트까지 증명하지는 않는다. 캐시를 비워 강제하지 않는다(내비에 영향).
 #      - 처음 옮길 때 예전 내부 기록이 많으면 USB 2.0 속도로 한동안 복사한다. 이 서비스 안의 일이라 브리지와는 상관없다.
 # 설정: drivelog=1|0 (기본 1, 그래도 G1 표시가 있어야), drivelog_tags=<꼬리표 목록>|all, drivelog_mb(세션 상한, 기본 1008),
-#       drivelog_chunk_s(묶음 길이 초, 기본 600, 최소 30), drivelog_mb는 0.3.2부터 안 씀(SSD는 5% 규칙만),
+#       drivelog_chunk_mb(0.3.3: 파일 하나 크기 MB, 기본 8, 1~64; drivelog_chunk_s는 안 씀), drivelog_mb는 0.3.2부터 안 씀(SSD는 5% 규칙만),
 #       drivelog_internal=0|1(기본 0, 12-01 결정: SSD가 없을 때 헤드유닛 안에 상세 기록할지. 1이면 /data/nemesis/dn8/dlint/에
 #       drivelog_internal_mb(기본 256MB) 상한으로 쓰고(B4: 넘으면 dlint 안의 우리 이름 묶음 파일만 오래된 것부터 지움),
 #       /data 남은 공간 300MB 미만이면 멈춤. SSD가 꽂히면 SSD로 바꿔 쓰고 헤드유닛 안 기록은 파일마다 md5 확인 후 SSD로 옮긴다).
 . /data/nemesis/apps/dn8.bridge/lib/common.sh
 
-DPID=/dev/.dn8-drivelog.pid     # /dev = 메모리(재부팅하면 비워짐)
+DPID=/dev/.dn8-drivelog.pid     # /dev = 메모리(재부팅하면 비워짐). 0.3.3: split pid
+DLC=/dev/.dn8-drivelog.lc       # 0.3.3: 기록기 logcat pid
+SEQF=/data/nemesis/dn8/drivelog.seq
 blog "start pid $$"
 
 dl_vol() {   # 출력: 표시 폴더가 있는 rw vfat 볼륨의 맨 위 경로(첫 번째 것)
@@ -51,54 +62,52 @@ dl_vol() {   # 출력: 표시 폴더가 있는 rw vfat 볼륨의 맨 위 경로(
   done < /proc/mounts
   return 1
 }
-dl_ours() {   # 0 = pid $1이 우리 기록기 logcat(dn8log·dlint 안에 씀). 브리지의 logcat(표준출력 = 파이프)은 아님
+dl_ours() {   # 0 = pid $1이 우리 기록기(logcat 또는 split). 브리지의 logcat(꼬리표에 dn8log 없음)은 아님
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
-  [ -d /proc/$1 ] && $BB grep -q logcat /proc/$1/cmdline 2>/dev/null || return 1
-  $BB grep -qE 'dn8log|dlint' /proc/$1/cmdline 2>/dev/null && return 0      # 0.3.1 이전(logcat -f <경로>)
-  $BB readlink /proc/$1/fd/1 2>/dev/null | $BB grep -qE '/dn8log/|/dlint/'   # 0.3.2(표준출력 → 묶음 파일)
+  [ -d /proc/$1 ] || return 1
+  _oc=$($BB tr '\0' ' ' < /proc/$1/cmdline 2>/dev/null)
+  case "$_oc" in
+    logcat*dn8log*|*/logcat*dn8log*|logcat*dlint*|*/logcat*dlint*) return 0 ;;   # 0.3.3 기록기 logcat(-s … dn8log), 0.3.1 이전(-f <경로>)
+    *busybox\ split\ *dn8log/*|*busybox\ split\ *dlint/*) return 0 ;;          # 0.3.3 split
+    logcat*|*/logcat*) $BB readlink /proc/$1/fd/1 2>/dev/null | $BB grep -qE '/dn8log/|/dlint/' ;;   # 0.3.2(표준출력 → 묶음 파일)
+    *) return 1 ;;
+  esac
 }
-dl_alive() { [ -f $DPID ] && dl_ours "$($BB cat $DPID)"; }
+dl_alive() { [ -f $DPID ] && [ -f $DLC ] && dl_ours "$($BB cat $DPID)" && dl_ours "$($BB cat $DLC)"; }
 dl_kcap() {   # B6: $1 = 무슨 일. 그 일마다 한 번 부른다
   blog "drivelog: kernel lines at uptime $(up) ($1):"
   dmesg 2>/dev/null | $BB grep -iE 'usb|hub|scsi|sd[a-z]|fat|reset|over-current|error' | $BB tail -60 | while read -r _l; do echo "  k $_l"; done
 }
-rec_file() { echo "$SES/logcat-$($BB printf %04d $1).txt"; }
-rec_start() {   # $1 = 묶음 번호. RP = 새 logcat pid, RF = 그 파일
-  RF=$(rec_file $1)
-  if [ "$DL_TAGS" = all ]; then logcat -v threadtime > $RF 2>/dev/null &
-  else logcat -v threadtime -s $DL_TAGS dn8log > $RF 2>/dev/null &
+rec_start() {   # 0.3.3: 세션 내내 logcat 하나 | split. RP = split pid(→ $DPID), logcat pid → $DLC
+  $BB rm -f $DLC
+  if [ "$DL_TAGS" = all ]; then
+    ( logcat -v threadtime -s '*:V' dn8log:V 2>/dev/null & echo $! > $DLC; wait ) | $BB split -b ${DL_CHUNK_MB}m -a 4 /proc/self/fd/0 $SES/logcat- 2>/dev/null &
+  else
+    ( logcat -v threadtime -s $DL_TAGS dn8log 2>/dev/null & echo $! > $DLC; wait ) | $BB split -b ${DL_CHUNK_MB}m -a 4 /proc/self/fd/0 $SES/logcat- 2>/dev/null &
   fi
-  RP=$!
+  RP=$!; echo $RP > $DPID
+  _w=0; while [ $_w -lt 5 ] && [ ! -s $DLC ]; do sleep 1; _w=$(( _w + 1 )); done
 }
-rec_switch() {   # B2·B3: 끝 표시 → 새 logcat → 새 파일이 비지 않고 옛 파일에 끝 표시가 들어오면 → 옛 logcat 끝냄
-  # 옛 파일에 끝 표시가 들어온 뒤에 끊어야 PC에서 "끝 표시까지 버리기"를 해도 빠지는 줄이 없다(logcat은 순서대로 쓴다).
-  _op=$RP; _of=$RF; _mk="chunk $($BB printf %04d $CN) end"
-  /system/bin/log -t dn8log "$_mk"
-  CN=$(( CN + 1 )); rec_start $CN; echo $RP > $DPID
-  _w=0
-  while [ $_w -lt 10 ]; do
-    [ -s $RF ] && $BB tail -c 65536 $_of 2>/dev/null | $BB grep -q "$_mk" && break
-    sleep 1; _w=$(( _w + 1 ))
-  done
-  [ -s $RF ] || blog "drivelog: new chunk ${RF##*/} still empty after 10 s, switching anyway"
-  $BB tail -c 65536 $_of 2>/dev/null | $BB grep -q "$_mk" || blog "drivelog: end mark not seen in ${_of##*/} after 10 s, switching anyway"
-  dl_ours $_op && kill $_op 2>/dev/null
-  CST=$(up); LSZ=; LGROW=$(up)
-}
+rec_cur() { $BB ls $SES/logcat-[a-z][a-z][a-z][a-z] 2>/dev/null | $BB tail -1; }   # split이 지금 쓰는 파일(이름순 마지막)
+# 0.3.3: 지울 순서 = 예전 이름 세션(번호 없음, 0.3.2) 먼저, 그다음 번호 세션을 번호순. glob은 이름순이고 번호는 6자리 0채움.
+INT_OLDG='/data/nemesis/dn8/dlint/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*/logcat-*'
+INT_NEWG='/data/nemesis/dn8/dlint/[0-9][0-9][0-9][0-9][0-9][0-9]-*/logcat-*'
+INT_RE='^/data/nemesis/dn8/dlint/([0-9]{6}-)?[0-9]{8}-[0-9]{6}-[0-9a-f]{8}/logcat-([0-9]{4}\.txt|[a-z]{4})$'
 dl_int_trim() {   # B4: 헤드유닛 안 묶음 파일 합이 DL_INT_MB를 넘으면 오래된 것부터(지금 쓰는 파일 빼고) 지운다. KB로 셈(32비트)
-  _lim=$(( DL_INT_MB * 1024 )); _tot=0; _nd=0
-  for _f in $INT/*/logcat-*.txt; do [ -f "$_f" ] || continue; set -- $($BB du -k "$_f"); _tot=$(( _tot + $1 )); done
-  for _f in $INT/*/logcat-*.txt; do
+  _lim=$(( DL_INT_MB * 1024 )); _tot=0; _nd=0; _cur=$(rec_cur)
+  for _f in $INT_OLDG $INT_NEWG; do [ -f "$_f" ] || continue; set -- $($BB du -k "$_f"); _tot=$(( _tot + $1 )); done
+  for _f in $INT_OLDG $INT_NEWG; do
     [ $_tot -le $_lim ] && break
-    [ -f "$_f" ] && [ "$_f" != "$RF" ] || continue
-    echo "$_f" | $BB grep -qE '^/data/nemesis/dn8/dlint/[0-9]{8}-[0-9]{6}-[0-9a-f]{8}/logcat-[0-9]{4}\.txt$' || continue
+    [ -f "$_f" ] && [ "$_f" != "$_cur" ] || continue
+    echo "$_f" | $BB grep -qE "$INT_RE" || continue
     set -- $($BB du -k "$_f"); rm -f "$_f" && { _tot=$(( _tot - $1 )); _nd=$(( _nd + 1 )); }
   done
   [ $_nd -gt 0 ] && blog "drivelog: internal over ${DL_INT_MB}MB -> removed $_nd oldest chunk file(s), now ${_tot}KB"
   return 0
 }
-dl_stop() {   # $1 = 까닭
-  if [ -f $DPID ]; then _p=$($BB cat $DPID); dl_ours "$_p" && kill $_p 2>/dev/null; rm -f $DPID; fi
+dl_stop() {   # $1 = 까닭. logcat을 먼저 끝내면 split이 남은 것을 다 쓰고 스스로 끝난다
+  if [ -f $DLC ]; then _p=$($BB cat $DLC); dl_ours "$_p" && kill $_p 2>/dev/null; rm -f $DLC; fi
+  if [ -f $DPID ]; then _p=$($BB cat $DPID); sleep 1; dl_ours "$_p" && kill $_p 2>/dev/null; rm -f $DPID; fi
   [ -n "$SES" ] && [ -d "$SES" ] && { [ "$MODE" = ssd ] && dl_copy all; echo "$($BB date '+%m-%d %H:%M:%S') stop: $1" >> $SES/info.txt; sync; }
   [ -n "$SES" ] && blog "drivelog: stopped ($1) $SES"
   SES=; state_set drivelog off
@@ -117,7 +126,7 @@ dl_info() {
     echo "package: $($BB grep -s '^package-version=' $P/NEMESIS.data)"
     echo "bridge awk md5: $($BB md5sum $P/bin/bridge.awk 2>/dev/null | $BB cut -c1-32)"
     echo "tiles: $TILES"
-    echo "tags: $DL_TAGS (+dn8log)  chunk: ${DL_CHUNK_S}s  mode: $MODE"
+    echo "tags: $DL_TAGS (+dn8log)  file: ${DL_CHUNK_MB}MB (logcat | split, join = cat in name order)  mode: $MODE  seq: $SEQ"
     echo "config:"; $BB grep -v -E '^\s*(#|$)' $C/config 2>/dev/null
   } > $SES/info.txt 2>/dev/null
 }
@@ -184,7 +193,7 @@ dl_migrate() {   # 헤드유닛 안에 쌓인 브리지 기록·통계를 SSD로
   # 헤드유닛 안 상세 기록(drivelog_internal=1로 SSD 없을 때 쓴 것): 지금 쓰는 세션이 아닌 것만, 파일마다 md5 확인 후 지움
   for _d in $INT/*; do
     [ -d "$_d" ] || continue
-    echo "$_d" | $BB grep -qE '^/data/nemesis/dn8/dlint/[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$' || continue
+    echo "$_d" | $BB grep -qE '^/data/nemesis/dn8/dlint/([0-9]{6}-)?[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$' || continue
     [ "$_d" = "$SES" ] && continue
     _t="$_M/internal/${_d##*/}"; mkdir -p "$_t" 2>/dev/null || continue
     _bad=0
@@ -199,31 +208,37 @@ dl_migrate() {   # 헤드유닛 안에 쌓인 브리지 기록·통계를 SSD로
   [ $_n -gt 0 ] && { blog "drivelog: moved $_n item(s) from the head unit to $_M (md5 checked)"; sync; }
 }
 dl_cfg() {
-  DRIVELOG=1; DL_TAGS="ExSL ClusterService SystemService CoNA dn8bridge"; DL_CHUNK_S=600; DL_INT=0; DL_INT_MB=256
+  DRIVELOG=1; DL_TAGS="ExSL ClusterService SystemService CoNA dn8bridge"; DL_CHUNK_MB=8; DL_INT=0; DL_INT_MB=256
   [ -f $C/config ] || return 0
   while IFS='=' read _k _v; do
     _v=${_v%%#*}; _v=$(echo $_v)
     case "$_k" in
       drivelog) [ -n "$_v" ] && DRIVELOG=$_v ;;
       drivelog_tags) [ -n "$_v" ] && DL_TAGS=$_v ;;
-      drivelog_chunk_s) [ -n "$_v" ] && DL_CHUNK_S=$_v ;;
+      drivelog_chunk_mb) [ -n "$_v" ] && DL_CHUNK_MB=$_v ;;
       drivelog_internal) [ -n "$_v" ] && DL_INT=$_v ;;
       drivelog_internal_mb) [ -n "$_v" ] && DL_INT_MB=$_v ;;
     esac
   done < $C/config
-  case "$DL_CHUNK_S" in ''|*[!0-9]*) DL_CHUNK_S=600 ;; esac; [ $DL_CHUNK_S -lt 30 ] && DL_CHUNK_S=30
+  case "$DL_CHUNK_MB" in ''|*[!0-9]*) DL_CHUNK_MB=8 ;; esac; [ $DL_CHUNK_MB -lt 1 ] && DL_CHUNK_MB=1; [ $DL_CHUNK_MB -gt 64 ] && DL_CHUNK_MB=64
   case "$DL_INT_MB" in ''|*[!0-9]*) DL_INT_MB=256 ;; esac
 }
 
-SES=; VOL=; MODE=; LSZ=; LGROW=0; RETRY=0; TOASTED=0; FULLTOAST=0; T=0; CN=0; CST=0; RP=; RF=
+SES=; VOL=; MODE=; LSZ=; LGROW=0; RETRY=0; TOASTED=0; FULLTOAST=0; T=0; RP=; SEQ=
+dl_seq() {   # 다음 세션 번호(6자리). 파일이 없거나 깨졌으면 1부터. 차의 sh는 32비트지만 세션 수라 넘칠 일 없음
+  _s=$($BB cat $SEQF 2>/dev/null); case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
+  _s=$(( $($BB expr "$_s" + 0) + 1 )); [ $_s -gt 999999 ] && _s=1
+  echo $_s > $SEQF; sync
+  SEQ=$($BB printf %06d $_s)
+}
 INT=/data/nemesis/dn8/dlint     # 헤드유닛 안 상세 기록 자리(drivelog_internal=1일 때만)
 INT_MINFREE_MB=300
 [ -n "$DL_LIB" ] && return 0    # 차 안 시험이 함수만 읽을 때
-# A3: 예전 기록기(업데이트·재시작 전 이 서비스가 띄운 logcat)가 살아 있으면 끝낸다. 브리지 logcat은 dl_ours가 거른다.
-for _p in $($BB grep -s -l "[l]ogcat" /proc/[0-9]*/cmdline 2>/dev/null | $BB cut -d/ -f3); do
-  dl_ours $_p && kill $_p 2>/dev/null && blog "drivelog: stopped a previous recorder logcat pid $_p"
+# A3: 예전 기록기(업데이트·재시작 전 이 서비스가 띄운 logcat·split)가 살아 있으면 끝낸다. 브리지 logcat은 dl_ours가 거른다.
+for _p in $($BB grep -s -l -E "[l]ogcat|[s]plit" /proc/[0-9]*/cmdline 2>/dev/null | $BB cut -d/ -f3); do
+  dl_ours $_p && kill $_p 2>/dev/null && blog "drivelog: stopped a previous recorder process pid $_p"
 done
-rm -f $DPID
+rm -f $DPID $DLC
 while :; do
   cfg_load; dl_cfg
   if [ "$DRIVELOG" != 1 ]; then dl_alive && dl_stop "drivelog=0"; sleep 10; continue; fi
@@ -257,31 +272,30 @@ while :; do
       dl_stop "logcat ended"; state_set fault drivelog-stalled; RETRY=$(( $(up) + 60 ))
     fi
     [ $(up) -lt $RETRY ] && { sleep 10; continue; }
-    VOL=$_v; MODE=$_mode; _b=$(bootid)
-    if [ $MODE = ssd ]; then SES=$VOL/dn8log/$($BB date '+%Y%m%d-%H%M%S')-${_b%%-*}
-    else SES=$INT/$($BB date '+%Y%m%d-%H%M%S')-${_b%%-*}; fi
+    VOL=$_v; MODE=$_mode; _b=$(bootid); dl_seq
+    if [ $MODE = ssd ]; then SES=$VOL/dn8log/$SEQ-$($BB date '+%Y%m%d-%H%M%S')-${_b%%-*}
+    else SES=$INT/$SEQ-$($BB date '+%Y%m%d-%H%M%S')-${_b%%-*}; fi
     if ! mkdir -p $SES 2>/dev/null; then blog "drivelog: cannot create $SES"; SES=; RETRY=$(( $(up) + 60 )); sleep 10; continue; fi
     dl_info
-    CN=0; rec_start 0; echo $RP > $DPID; CST=$(up)
+    rec_start
     LSZ=; LGROW=$(up); T=0
     state_set drivelog "on $SES"
     $BB grep -q '^fault=drivelog-stalled$' $C/state && state_set fault ""
-    blog "drivelog: recording ($MODE) to $SES (tags: $DL_TAGS +dn8log, chunk ${DL_CHUNK_S}s)"
+    blog "drivelog: recording ($MODE) to $SES (tags: $DL_TAGS +dn8log, logcat | split ${DL_CHUNK_MB}MB files)"
     [ $TOASTED = 0 ] && [ $MODE = ssd ] && { TOASTED=1; toast "주행 기록 시작 → SSD"; }
     [ $MODE = ssd ] && dl_migrate
   fi
-  # 묶음 바꾸기(B2·B3), 헤드유닛 안이면 예산 맞추기(B4)
-  if [ $(( $(up) - CST )) -ge $DL_CHUNK_S ]; then rec_switch; [ $MODE = int ] && dl_int_trim; fi
-  # 기록 중: 지금 묶음 파일이 늘어나는지
-  _s=$($BB wc -c < $RF 2>/dev/null)
+  # 기록 중: 지금 파일(split이 쓰는 마지막 파일)의 이름이나 크기가 바뀌는지
+  _cf=$(rec_cur); _s="${_cf##*/} $($BB wc -c < "$_cf" 2>/dev/null)"
   if [ "$_s" != "$LSZ" ]; then LSZ=$_s; LGROW=$(up)
   elif [ $(( $(up) - LGROW )) -ge 60 ] && pidfile_alive $C/bl.pid logcat; then
-    blog "drivelog: ${RF##*/} not growing for 60 s while the bridge logcat is alive"
+    blog "drivelog: ${_cf##*/} not growing for 60 s while the bridge logcat is alive"
     dl_kcap "chunk not growing"
     dl_stop "stalled"; state_set fault drivelog-stalled; RETRY=$(( $(up) + 60 )); sleep 10; continue
   fi
   T=$(( T + 10 ))
   [ $(( T % 30 )) = 0 ] && { sync; /system/bin/log -t dn8log "alive $(up)"; }
+  [ $(( T % 60 )) = 0 ] && [ $MODE = int ] && dl_int_trim     # B4: 헤드유닛 안이면 1분마다 예산 맞추기
   [ $(( T % 60 )) = 0 ] && [ $MODE = ssd ] && dl_copy
   [ $(( T % 300 )) = 0 ] && [ $MODE = ssd ] && dl_migrate
   sleep 10
