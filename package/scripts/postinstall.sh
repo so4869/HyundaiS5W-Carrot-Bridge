@@ -24,5 +24,14 @@ chmod 755 /data/nemesis/apps/dn8.bridge/svc/*.sh /data/nemesis/apps/dn8.bridge/b
 if [ -f /data/local/tmp/dn8shadow/pid ]; then kill $(cat /data/local/tmp/dn8shadow/pid) 2>/dev/null; fi
 for _p in $(/system/bin/busybox grep -s -l "dn8[s]hadow" /proc/[0-9]*/cmdline 2>/dev/null | /system/bin/busybox cut -d/ -f3); do kill $_p 2>/dev/null; done
 rm -rf /data/local/tmp/dn8shadow
+# A2(12-02): 업데이트 때 옛 브리지 파이프(옛 awk·옛 설정)를 여기서 끝낸다. 0.3.1 첫 주행은 새 서비스가 살아 있는 옛 파이프를
+# 물려받아 주행 내내 옛 것으로 돌았다. 이번 부팅의 pid 파일(logcat·udpsend)과, 명령줄에 브리지 표시(MARK=dn8mark)가 있는 awk.
+# 새 브리지 서비스가 파이프가 없는 것을 보고 새 프로그램·새 설정으로 다시 띄운다(pipe.sig가 그 뒤를 지킴).
+_bid=$(/system/bin/busybox cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+for _f in bl.pid pipe.pid; do
+  [ -f /data/nemesis/dn8/$_f ] || continue
+  set -- $(/system/bin/busybox cat /data/nemesis/dn8/$_f); [ "$2" = "$_bid" ] && kill $1 2>/dev/null
+done
+for _p in $(/system/bin/busybox grep -s -l "MARK=[d]n8mark" /proc/[0-9]*/cmdline 2>/dev/null | /system/bin/busybox cut -d/ -f3); do kill $_p 2>/dev/null; done
 rm -f /dev/.dn8-updating /data/nemesis/dn8.updating
 exit 0

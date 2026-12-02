@@ -9,6 +9,13 @@ SV=$RP/survey_info
 KO=$P/bin/88x2bu.ko
 KO_MD5=4365323f5141ead1714a8c08207b9788
 AWK=$P/bin/bridge.awk
+# 0.3.2(12-02 실차): 업데이트 뒤 새 서비스가 살아 있는 예전 파이프(예전 awk·예전 설정)를 그대로 물려받아 주행 내내 돈 일이 있었다.
+# 그래서 파이프를 띄울 때 "패키지 버전 + awk·udpsend 파일 md5 + awk에 넘기는 설정"을 pipe.sig에 적고(A1),
+# 지금 값과 다르면 살아 있어도 다시 띄운다. 업데이트 때는 postinstall이 옛 파이프를 먼저 끝낸다(A2). 이것은 그 뒤의 지킴이.
+# 업데이트(awk가 바뀜)와 설정 바꾸기(debug, tiles, conflict 등) 모두 다음 고리(약 2초)에 반영된다.
+AWK_MD5=$($BB md5sum $AWK 2>/dev/null | $BB cut -c1-32)
+UDP_MD5=$($BB md5sum $P/bin/udpsend 2>/dev/null | $BB cut -c1-32)
+PKGV=$($BB grep -s '^package-version=' $P/NEMESIS.data | $BB cut -d= -f2)
 
 blog "start pid $$ boot $(bootid) uptime $(up)"
 state_set bridge starting
@@ -254,6 +261,7 @@ pipe_stop() {
   sleep 1
   pidfile_kill $C/pipe.pid udpsend
 }
+pipe_sig() { echo "$(bootid) $PKGV $AWK_MD5 $UDP_MD5 $SCHOOL_CAP $UNKNOWN_LIMIT $FILL $FILL_MAX $TILES $CONFLICT $DEBUG $COMMA_IP"; }
 pipe_start() {
   MK=dn8mark-$$-$(up); /system/bin/log -t dn8bridge $MK
   _dbg=; [ "$DEBUG" = 1 ] && _dbg="-v DEBUG=1 -v DBGFILE=$C/bridge_dbg.txt"
@@ -270,13 +278,17 @@ pipe_start() {
     | { $BB awk -v MARK=$MK -v WRAP=0 -v SCHOOL_CAP=$SCHOOL_CAP -v UNKNOWN_LIMIT=$UNKNOWN_LIMIT -v FILL=$FILL -v FILL_MAX=$_fm -v TILES=$TILES -v CONFLICT=$CONFLICT -v STATFILE=$C/limit_stat $_dbg -f $AWK; echo "$? $(up)" > $C/bridge_awk.rc; } \
     | $P/bin/udpsend $UDEST 7706 $US 7705 > /dev/null 2>&1 &
   echo "$! $(bootid)" > $C/pipe.pid
+  pipe_sig > $C/pipe.sig
   CSTATE=
   PSTART=$(up)
 }
 # 살아 있음 = udpsend(파이프 끝)·logcat·브리지 awk가 모두 있음. awk는 명령줄의 MARK로 찾는다
 # ([d]로 써서 찾는 grep 자신은 안 걸리게, -s 필수: 훑는 사이 사라진 프로세스가 있으면 rc=2). 콤마가 조용한 것(silent)은 다시 띄울 이유가 아니다.
 pipe_alive() {
+  PWHY=
   pidfile_alive $C/pipe.pid udpsend && pidfile_alive $C/bl.pid logcat || return 1
+  _os=$($BB cat $C/pipe.sig 2>/dev/null)
+  [ "$_os" = "$(pipe_sig)" ] || { PWHY=changed; POLD=${_os:-none}; return 1; }
   [ -z "$MK" ] && return 0
   [ -n "$($BB grep -s -l "MARK=[d]${MK#d}" /proc/[0-9]*/cmdline 2>/dev/null)" ]
 }
@@ -437,7 +449,11 @@ while :; do
   # 브리지(UDP 7706): 콤마를 먼저 찾지 않는다(udpsend가 7705에서 찾는다)
   if ! pipe_alive; then
     pipe_stop
-    if [ -n "$PSTART" ]; then
+    if [ "$PWHY" = changed ]; then
+      # 프로그램이나 설정이 바뀜: 죽은 게 아니니 기다리지 않는다. 남은 awk가 끝나도록(logcat이 닫히면 끝남) 1초만.
+      blog "bridge program or settings changed -> restarting the bridge (was: ${POLD#* }, now: $(pipe_sig | $BB cut -d' ' -f2-))"
+      PSTART=; sleep 1
+    elif [ -n "$PSTART" ]; then
       _ran=$(( $(up) - PSTART )); PSTART=
       blog "bridge ended after ${_ran}s, awk rc $($BB cat $C/bridge_awk.rc 2>/dev/null || echo running), udp: $($BB cat $US 2>/dev/null)"
       [ $_ran -ge 30 ] && BACKOFF=5
