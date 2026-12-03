@@ -1,9 +1,11 @@
-# dn8-bridge v0.6.4r2 (2026-12-02): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.6.5r2 (2026-12-04): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #   v0.6: 도로 제한속도 조회(limit.awk v1)를 이 스크립트 안으로 합침. logcat 1개 -> awk 1개 -> nc 1개.
 #   v0.6.1: CPU 줄이기 2건(쓰지 않는 CoNA 줄을 맨 앞에서 버림, 링크 단위 범위 검사) + 도로 제한속도가 바뀔 때 RL_BURST번 보냄.
 #   v0.6.2: UDP 7706용 출력(WRAP=0) + 묶은 칸 파일(TLEVELS) 읽기.
 #   v0.6.3: 내비의 현재 차로 수 읽기 + 겹친 후보를 좁히는 규칙(CONFLICT, 기본은 꺼짐) + 겹침 기록(DEBUG).
 #   v0.6.4: 차로 수 규칙은 값을 유지하거나 낮출 때만 + 겹친 채로 값을 버려야 할 때 가장 낮은 후보 값으로 내림.
+#   v0.6.5: 주 항목을 당근 목표가 가장 낮은 후보로 고름(방지턱이 카메라·보호구역에 밀리던 것), 보호구역에 덮인 방지턱 기억,
+#           보호구역 상한을 알려진 제한(구역 카메라 -> 순정 지도)으로, 구역 안 제한 0 카메라가 상한을 지우던 것 고침.
 #
 # 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
 #               logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge \
@@ -29,6 +31,26 @@
 # 설정(-v 로 바꿈):
 #   SCHOOL_CAP   보호구역 안 속도 상한 km/h (0 = 끔)                         기본 40
 #   SCHOOL_HOLD  상한을 걸 때 보내는 남은 거리 m(매 패킷 다시 채움)            기본 150
+#   ZONE_MAX     보호구역 상한으로 쓸 알려진 제한의 최댓값. 넘으면 모르는 것으로 보고 SCHOOL_CAP   기본 50
+#                상한 값 순서: 이 구역에서 본 카메라 제한(앞에 떠 있던 것 포함, 가장 낮은 것, 구역 끝까지 기억)
+#                -> 순정 지도 제한(updateSLIF mapSource 1) -> SCHOOL_CAP. 조회 채움 값(FILL)은 쓰지 않는다.
+#   ZONE_CAM     1이면 구역 안에 카메라가 떠 있어도 구역 상한을 후보로 같이 비교(낮은 쪽을 보냄).
+#                0이면 지금처럼 제한 있는 카메라가 떠 있는 동안은 카메라만.                          기본 0
+#   주 항목 고르기: 당근(carrot_serv.py _update_sdi)은 카메라·구간단속이 주 항목이면 방지턱(nSdiPlusType 22)을 보지 않는다.
+#     그래서 후보마다 당근이 낼 목표 속도를 같은 식(calculate_current_speed)으로 계산해 가장 낮은 것을 주 항목으로 보낸다.
+#     카메라 = 곡선(거리, 제한 x CR_SF%, CR_END초), 구간단속 중(cameraType 1)·보호구역 = 제한 x CR_SF% 평평,
+#     방지턱 = 곡선(거리, BUMP_SPEED, BUMP_TIME초). 방지턱은 다른 주 항목보다 BUMP_MARGIN 이상 낮을 때만 올리고
+#     (일찍 올리면 상한보다 높은 목표가 나감). 올린 뒤에도 매 패킷 다시 비교해 다른 후보가 더 낮아지면 곧바로 넘긴다
+#     (r2: 뒤에 뜬 카메라). 올린 동안은 주 항목을 비우고
+#     nSdiPlusType 22만 보낸다(카메라·보호구역이 없을 때 보내던 것과 같은 모양). 도로 종류 1(고속)에서는 당근이 방지턱을 안 본다.
+#   CR_SF(105) CR_DECEL(120, x0.01 m/s^2) CR_END(7) BUMP_SPEED(20) BUMP_TIME(1) BUMP_END(2 m): 당근 설정과 같게 둔다
+#     (AutoNaviSpeedSafetyFactor, AutoNaviSpeedDecelRate, AutoNaviSpeedCtrlEnd, AutoNaviSpeedBumpSpeed, AutoNaviSpeedBumpTime,
+#      AutoNaviSpeedBumpEndDistance/100). 콤마에서 읽어 오지 않는다. PC의 점검 도구가 다르면 알려 준다.
+#   BUMP_MARGIN  방지턱을 주 항목으로 올리는 차이(km/h)                                            기본 3
+#   BMEM_MAX(150 m) BMEM_SEC(20) BMEM_SCALE(0.95): 순정이 방지턱(safeType 1)을 보호구역(13)으로 곧바로 덮었을 때,
+#     마지막 거리가 BMEM_MAX 이하이고 차속을 알면 기억한다. 남은 거리는 차속 x 시간 x BMEM_SCALE로 줄인다
+#     (계기 속도가 실제보다 높아 거리가 빨리 줄어드니 늦게 풀리는 쪽). BMEM_SEC초가 지나거나, "항목 없음"이 오거나,
+#     새 방지턱이 오거나, 추정 거리가 0 이하이면 버린다.
 #   UNKNOWN_LIMIT 도로 제한속도를 모를 때 보낼 값(0이면 당근이 30으로 처리)    기본 0
 #   HB           보내는 최소 주기(초)                                         기본 1
 #   RL_BURST     도로 제한속도 값이 바뀐 패킷을 이 횟수만큼 이어서 보냄(1 = 한 번만)        기본 6
@@ -120,6 +142,33 @@ function tsec(t,   a, n) {
 }
 
 function newer(a, b) { return a > b ? a : b }
+
+function curve(d, v, t,   sv, dd, x) {
+  # 당근 calculate_current_speed(66a728a 361행)와 같은 식. d = 남은 거리 m, v = 목표 km/h, t = 미리 맞출 초. km/h를 돌려준다.
+  sv = v / 3.6; dd = d - sv * t
+  if (dd <= 0) return v + 0
+  x = sqrt(sv * sv + 2 * CR_DECEL / 100 * dd) * 3.6
+  if (x > 250) x = 250
+  return (x < v) ? v + 0 : x + 0
+}
+
+function zone_limit(   z, why) {
+  z = SCHOOL_CAP; why = "default"
+  if (zone_cam > 0) { z = zone_cam; why = "camera" }
+  else if (road_limit > 0 && road_limit <= ZONE_MAX) { z = road_limit; why = "map" }
+  if (z != zone_lim_v) { dbg("school zone limit " z " (" why "; camera " zone_cam ", map " road_limit ")"); zone_lim_v = z }
+  return z + 0
+}
+
+function zone_leave(why) {
+  zone = 0; zone_none_t = 0; zone_cam = 0; zone_lim_v = -1
+  dbg("school zone: left" why); mark()
+}
+
+function bmem_drop(why) {
+  if (bmem_on) { dbg("bump memory dropped (" why ", " int(bmem_d) " m)"); mark() }
+  bmem_on = 0; bmem_d = 0
+}
 
 function mark() { if (!dirty) dirty_t = now; dirty = 1 }
 
@@ -347,11 +396,39 @@ function lk_tick(   s, fv, mv) {
   }
 }
 
-function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js, nrep) {
+function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js, nrep, camv, tc, zv, zl, tz, who, bdist, tb, tm) {
   if (!live) { last_emit = now; dirty = 0; return }
   sdi = -1; lim = 0; dist = 0; bt = -1; bs = 0; bd = 0; pt = -1; pd = 0
+  rc = (link_class == 1) ? 1 : 5
 
-  if (cam_on) {
+  # 후보 1: 카메라(제한이 있을 때만). 구간단속 중(1)은 평평, 나머지는 곡선
+  camv = 0; tc = 0
+  if (cam_on && cam_limit > 0) {
+    camv = 1
+    tc = (cam_ct == 1) ? cam_limit * CR_SF / 100 : curve(cam_dist, cam_limit * CR_SF / 100, CR_END)
+  }
+  # 후보 2: 보호구역 상한(ZONE_CAM=0이면 제한 있는 카메라가 없을 때만)
+  zv = 0; zl = 0; tz = 0
+  if (zone && SCHOOL_CAP > 0 && (ZONE_CAM || !camv)) { zv = 1; zl = zone_limit(); tz = zl * CR_SF / 100 }
+  who = "none"
+  if (camv && (!zv || tc <= tz)) who = "camera"
+  else if (zv) who = "zone"
+  # 후보 3: 방지턱(순정이 알려 주는 중이거나 기억한 것)
+  bdist = -1
+  if (safe_on && safe_type == 1) bdist = safe_dist
+  else if (bmem_on) bdist = int(bmem_d)
+  if (bdist > BUMP_END && rc > 1) {
+    pt = 22; pd = bdist
+    if (who != "none") {   # 올릴 때는 3 km/h 이상 낮아야, 내릴 때는 다른 후보가 더 낮아지면 곧바로(뒤에 뜬 카메라도 비교)
+      tb = curve(bdist, BUMP_SPEED, BUMP_TIME); tm = (who == "camera") ? tc : tz
+      if (!bmain && tb <= tm - BUMP_MARGIN) { bmain = 1; dbg("bump main on: bump " int(tb) " < " who " " int(tm) " at " bdist " m") }
+      else if (bmain && tm < tb) { bmain = 0; dbg("bump main off (" who " " int(tm) " < bump " int(tb) " at " bdist " m)") }
+    }
+  } else if (bmain) { bmain = 0; dbg("bump main off (" (bdist < 0 ? "gone" : "end") ")") }
+  if (bmain) who = "bump"
+  if (who != main_who) { dbg("main " main_who " -> " who); main_who = who }
+
+  if (who == "camera") {
     lim = cam_limit; dist = cam_dist
     if (cam_ct == 1) {            # 구간단속 구간 중: 남은 구간 길이
       sdi = 4; bt = 2; bs = cam_limit; bd = cam_dist
@@ -364,18 +441,14 @@ function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js, nrep) {
     } else {                      # 모르는 종류: 과속 카메라로 취급(제한속도가 있을 때만 의미가 있다)
       sdi = 1
     }
-    if (lim <= 0) { sdi = -1; dist = 0; bt = -1; bs = 0; bd = 0 }
-  } else if (zone && SCHOOL_CAP > 0) {
-    # 카메라 없는 보호구역: 당근의 구간단속 처리로 상한을 유지시킨다
-    sdi = 4; lim = SCHOOL_CAP; dist = SCHOOL_HOLD; bt = 2; bs = SCHOOL_CAP; bd = SCHOOL_HOLD
+  } else if (who == "zone") {
+    # 보호구역: 당근의 구간단속 처리로 상한을 유지시킨다
+    sdi = 4; lim = zl; dist = SCHOOL_HOLD; bt = 2; bs = zl; bd = SCHOOL_HOLD
   }
-
-  if (safe_on && safe_type == 1) { pt = 22; pd = safe_dist }
 
   rl = UNKNOWN_LIMIT
   if (road_limit > 0) rl = road_limit
   else if (FILL && fill_v >= 30 && fill_v <= FILL_MAX) rl = fill_v
-  rc = (link_class == 1) ? 1 : 5
 
   js = "{\"nRoadLimitSpeed\":" rl ",\"roadcate\":" rc
   js = js ",\"nSdiType\":" sdi ",\"nSdiSpeedLimit\":" lim ",\"nSdiDist\":" dist ",\"nSdiSection\":-1"
@@ -398,6 +471,21 @@ function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js, nrep) {
 BEGIN {
   if (SCHOOL_CAP == "") SCHOOL_CAP = 40
   if (SCHOOL_HOLD == "") SCHOOL_HOLD = 150
+  if (ZONE_MAX == "") ZONE_MAX = 50
+  if (ZONE_CAM == "") ZONE_CAM = 0
+  if (CR_SF == "") CR_SF = 105
+  if (CR_DECEL == "") CR_DECEL = 120
+  if (CR_END == "") CR_END = 7
+  if (BUMP_SPEED == "") BUMP_SPEED = 20
+  if (BUMP_TIME == "") BUMP_TIME = 1
+  if (BUMP_END == "") BUMP_END = 2
+  if (BUMP_MARGIN == "") BUMP_MARGIN = 3
+  if (BMEM_MAX == "") BMEM_MAX = 150
+  if (BMEM_SEC == "") BMEM_SEC = 20
+  if (BMEM_SCALE == "") BMEM_SCALE = 0.95
+  ZONE_MAX += 0; ZONE_CAM += 0; CR_SF += 0; CR_DECEL += 0; CR_END += 0; BUMP_SPEED += 0; BUMP_TIME += 0; BUMP_END += 0
+  BUMP_MARGIN += 0; BMEM_MAX += 0; BMEM_SEC += 0; BMEM_SCALE += 0
+  zone_cam = 0; zone_lim_v = -1; bmem_on = 0; bmem_d = 0; bmem_t = 0; bmem_lt = 0; bmain = 0; main_who = "none"
   if (UNKNOWN_LIMIT == "") UNKNOWN_LIMIT = 0
   if (HB == "") HB = 1
   if (RL_BURST == "") RL_BURST = 6
@@ -466,11 +554,21 @@ cona {
     # 항목 없음: 통과와 취소가 같은 모양이다. 어느 쪽이든 내린다.
     if (safe_on) safe_clear(safe_dist <= 15 ? "passed" : "cancelled")
     if (zone && zone_none_t == 0) zone_none_t = now
+    if (bmem_on) bmem_drop("item none")
   } else {
+    if (safe_on && safe_type == 1 && st == 13) {
+      if (safe_dist <= BMEM_MAX && speed >= 0) {
+        bmem_drop("replaced"); bmem_on = 1; bmem_d = safe_dist; bmem_t = now; bmem_lt = now
+        dbg("bump remembered (1 -> 13 at " safe_dist " m)")
+      } else dbg("bump not remembered (" safe_dist " m, speed " speed ")")
+    } else if (st == 1 && bmem_on) bmem_drop("new bump")
     if (!safe_on || safe_type != st) dbg("safe item on: type " st ", " rd " m")
     safe_on = 1; safe_type = st; safe_dist = rd; safe_t = now
     if (st == 13) {
-      if (!zone) dbg("school zone: inside")
+      if (!zone) {
+        dbg("school zone: inside")
+        if (cam_on && cam_limit > 0 && cam_limit <= ZONE_MAX) zone_cam = cam_limit
+      }
       zone = 1; zone_none_t = 0; zone_t = now
     } else if (zone) {
       zone_none_t = 0; zone_t = now   # 구역 안에서 다른 항목(방지턱 등)이 칸을 차지한 동안은 구역 상태를 유지
@@ -488,6 +586,7 @@ cona {
   } else {
     if (!cam_on || cam_ct != ct || cam_limit != sl) dbg("camera on: cameraType " ct ", limit " sl ", " rd " m")
     cam_on = 1; cam_ct = ct; cam_limit = sl; cam_dist = rd; cam_t = now
+    if (zone && sl > 0 && sl <= ZONE_MAX && (zone_cam == 0 || sl < zone_cam)) zone_cam = sl
   }
   mark()
 }
@@ -515,7 +614,15 @@ cona {
   if (LK && live) lk_tick()
 
   # 보호구역 상태 해제: "항목 없음"이 ZONE_OFF초 이어지면 구역을 벗어난 것으로 본다
-  if (zone && zone_none_t > 0 && now - zone_none_t >= ZONE_OFF) { zone = 0; zone_none_t = 0; dbg("school zone: left"); mark() }
+  if (zone && zone_none_t > 0 && now - zone_none_t >= ZONE_OFF) zone_leave("")
+
+  # 기억한 방지턱: 차속으로 남은 거리를 줄인다
+  if (bmem_on) {
+    if (speed > 0) bmem_d -= speed / 3.6 * (now - bmem_lt) * BMEM_SCALE
+    bmem_lt = now
+    if (now - bmem_t > BMEM_SEC) bmem_drop(BMEM_SEC " s")
+    else if (bmem_d <= 0) bmem_drop("passed (estimate)")
+  }
 
   # 달리는 중인데 갱신이 끊긴 항목은 내린다(정차 중에는 값이 안 바뀌어 줄이 없으므로 유지).
   # 정차했다 출발한 직후에는 마지막 정차 시각부터 센다(출발하자마자 내려가는 것을 막음).
@@ -524,7 +631,7 @@ cona {
     lim_stale = (speed < 0) ? STALE * 2.5 : STALE
     if (cam_on && now - newer(cam_t, stop_t) > lim_stale) { cam_clear("stale"); mark() }
     if (safe_on && now - newer(safe_t, stop_t) > lim_stale) { safe_clear("stale"); mark() }
-    if (zone && now - newer(zone_t, stop_t) > lim_stale * 2.5) { zone = 0; zone_none_t = 0; dbg("school zone: left (stale)"); mark() }
+    if (zone && now - newer(zone_t, stop_t) > lim_stale * 2.5) zone_leave(" (stale)")
   }
 
   if ((dirty && now - dirty_t >= 0.3) || now - last_emit >= HB) emit()
