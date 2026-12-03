@@ -241,11 +241,11 @@ IRQ_LAST=
 irq_read() {   # IRQ_NOW = "<LOW_BAT_DET 횟수> <ANT_POWER_ERR 횟수>" (줄이 없으면 -). 셸 안에서만 읽음(새 프로세스 없음)
   _lb=-; _ap=-
   [ -r /proc/interrupts ] || { IRQ_NOW="- -"; return 0; }
-  while read -r _l; do
-    case "$_l" in *LOW_BAT_DET*|*ANT_POWER_ERR*) ;; *) continue ;; esac
-    set -- $_l; shift; _s=0     # " 40:  2  0  0  0  GIC 40 LOW_BAT_DET_4_5V" → 숫자 칸(CPU마다)만 더함
-    while [ $# -gt 0 ]; do case "$1" in ''|*[!0-9]*) break ;; esac; _s=$(( _s + $1 )); shift; done
-    case "$_l" in *LOW_BAT_DET*) _lb=$_s ;; *) _ap=$_s ;; esac
+  while read -r _qln; do
+    case "$_qln" in *LOW_BAT_DET*|*ANT_POWER_ERR*) ;; *) continue ;; esac
+    set -- $_qln; shift; _qs=0     # " 40:  2  0  0  0  GIC 40 LOW_BAT_DET_4_5V" → 숫자 칸(CPU마다)만 더함
+    while [ $# -gt 0 ]; do case "$1" in ''|*[!0-9]*) break ;; esac; _qs=$(( _qs + $1 )); shift; done
+    case "$_qln" in *LOW_BAT_DET*) _lb=$_qs ;; *) _ap=$_qs ;; esac
   done < /proc/interrupts
   IRQ_NOW="$_lb $_ap"
 }

@@ -41,16 +41,17 @@ ap_sig() { echo "$(bootid) $PKGV $SELF_MD5 $($BB md5sum $APC 2>/dev/null | $BB c
 # 커널이 EAGAIN("iptables: Try again.")을 돌려줬다. 그 명령은 통째로 안 들어간 것이라 같은 명령을 다시 해도 겹치지 않는다.
 # "Try again"일 때만 0.2초 뒤 다시, 모두 5번까지. 차의 iptables 1.4.11.1에는 -w가 없다(붙이면 모든 명령이 실패).
 # 돌려주는 값: 0 = 됨, 1 = 보통 실패(없는 것 지우기 등, 전과 같음. 출력은 전처럼 stderr로), 2 = 5번 내내 Try again.
+# IPTQ(r9d, dnat_set만 씀): 1 = "5번 내내" 줄은 안 적음(dnat_set이 직접 적음), 2 = "ok on try" 줄도 안 적음(같은 실패가 되풀이되는 동안).
 ipt_where() { _iwt=filter; [ "$1" = -t ] && { _iwt=$2; shift 2; }; echo "$_iwt $1 $2"; }   # 표·동작·체인만(주소는 안 적음)
 ipt() {
   _ipn=1
   while :; do
-    _ipo=$(iptables "$@" 2>&1) && { [ $_ipn -gt 1 ] && blog "iptables: ok on try $_ipn ($(ipt_where "$@"))"; return 0; }
+    _ipo=$(iptables "$@" 2>&1) && { [ $_ipn -gt 1 ] && [ "$IPTQ" != 2 ] && blog "iptables: ok on try $_ipn ($(ipt_where "$@"))"; return 0; }
     case "$_ipo" in
       *"Try again"*) ;;
       *) [ -n "$_ipo" ] && echo "$_ipo" >&2; return 1 ;;
     esac
-    [ $_ipn -ge 5 ] && { blog "iptables: still 'Try again' after 5 tries ($(ipt_where "$@"))"; return 2; }
+    [ $_ipn -ge 5 ] && { [ -n "$IPTQ" ] || blog "iptables: still 'Try again' after 5 tries ($(ipt_where "$@"))"; return 2; }   # IPTQ: 부른 쪽이 직접 적음(r9d)
     _ipn=$((_ipn + 1)); $BB usleep 200000
   done
 }
@@ -68,7 +69,7 @@ rules_down() {
   chain_del nat dn8_pre PREROUTING; chain_del nat dn8_post POSTROUTING
   chain_del filter dn8_in INPUT; chain_del filter dn8_fwd FORWARD
   ip rule del pref 98 2>/dev/null; ip route flush table $T 2>/dev/null
-  RSUB=; RGW=; DNC=; DNI=; $BB rm -f /dev/.dn8-ap-dnat
+  RSUB=; RGW=; DNC=; DNI=; DNFAIL=; DNITEM=; $BB rm -f /dev/.dn8-ap-dnat
   state_set nat off
 }
 rules_up() {   # AP를 띄우기 전에 한 번(N1: 막는 규칙이 맨 먼저, ip_forward는 맨 끝)
@@ -105,30 +106,54 @@ rules_up() {   # AP를 띄우기 전에 한 번(N1: 막는 규칙이 맨 먼저,
 #   그래서 당근이 AP에 붙어 있는 동안에는 핫스팟 쪽에서 유닛의 원격 셸(2323)에 못 들어간다.
 #   (유닛이 연 연결의 답 — DNS, DHCP 연장, 브리지 — 은 conntrack이 돌려주므로 넘기기에 안 걸린다)
 # ap_fwd=<목록>: "tcp:22 tcp:7000 udp:1234 icmp"처럼 적은 것만.
-# r9c: 하나라도 안 되면 DNC/DNI를 x로 두어(어떤 값과도 다름) 다음 고리(5초)에 -F부터 다시 한다(중복 없음).
-#   전엔 실패해도 "했다"고 기억해서 다음 주소 변화까지 그 포트가 빠진 채였다. -F가 안 되면 덧붙이지 않는다.
+# r9c/r9d: iptables 결과를 가른다.
+#   -F가 안 되면(1·2) 덧붙이지 않고 DNC/DNI를 x로 두어(어떤 값과도 다름) 다음 고리(5초)에 -F부터 다시.
+#   -A가 2(5번 내내 Try again)면 같은 식으로 다음 고리에 다시(-F부터라 중복 없음).
+#   -A가 1(iptables가 그 규칙을 거절, 예: 틀린 포트 번호)이면 그 항목만 건너뛰고 한 줄 적고, 나머지는 넣고 "했다"고 기억한다
+#   (다음 주소 변화까지 다시 안 부름. r9b와 같은 결과). all 한 줄짜리도 같다.
+#   같은 실패가 이어지는 동안 로그는 첫 번만(DNFAIL), 풀리면 한 줄. 5초마다 같은 줄이 쌓이지 않게(12-04).
+dn_say() { [ "$1" = "$DNFAIL" ] || blog "$2"; DNFAIL=$1; }
+dn_item() {   # 항목 하나에 대한 줄은 AP 한 번 뜬 동안 한 번만(DNITEM, rules_down이 비움). $1 = 항목, $2 = 글
+  case " $DNITEM " in *" $1 "*) return 0 ;; esac
+  DNITEM="$DNITEM $1"; blog "$2"
+}
+dnat_add() {   # $1 = 항목 이름(로그용, 주소 없음), 나머지 = iptables 인자
+  _dna=$1; shift
+  ipt "$@" 2>/dev/null; _dnr=$?
+  case $_dnr in
+    0) ;;
+    2) _dnf=1 ;;
+    *) dn_item "$_dna" "port forward: '$_dna' refused by iptables, skipped (the rest go in)" ;;
+  esac
+}
 dnat_set() {   # $1 = 당근 주소, $2 = 유닛의 wlan0 주소(둘 중 하나라도 비면 지움)
-  if ! ipt -t nat -F dn8_pre 2>/dev/null; then
-    DNC=x; DNI=x; $BB rm -f /dev/.dn8-ap-dnat; blog "port forward: could not clear the list -> again next round"; return 1
+  IPTQ=1; [ -n "$DNFAIL" ] && IPTQ=2
+  ipt -t nat -F dn8_pre 2>/dev/null; _dnr=$?
+  if [ $_dnr != 0 ]; then
+    IPTQ=; DNC=x; DNI=x; $BB rm -f /dev/.dn8-ap-dnat
+    dn_say F$_dnr "port forward: could not clear the list (rc $_dnr) -> again every round, logged once while it lasts"; return 1
   fi
   DNC=$1; DNI=$2; _dnf=0
   if [ -n "$DNC" ] && [ -n "$DNI" ]; then
     if [ "$AP_FWD" = all ]; then
-      ipt -t nat -A dn8_pre -i $SIF -d $DNI -j DNAT --to-destination $DNC || _dnf=1
+      dnat_add all -t nat -A dn8_pre -i $SIF -d $DNI -j DNAT --to-destination $DNC
     else
       for _e in $AP_FWD; do
         case "$_e" in
-          icmp) ipt -t nat -A dn8_pre -i $SIF -p icmp -d $DNI -j DNAT --to-destination $DNC || _dnf=1 ;;
-          tcp:[0-9]*|udp:[0-9]*) ipt -t nat -A dn8_pre -i $SIF -p ${_e%%:*} --dport ${_e#*:} -d $DNI -j DNAT --to-destination $DNC || _dnf=1 ;;
-          *) blog "port forward: '$_e' in ap_fwd not understood, skipped" ;;
+          icmp) dnat_add icmp -t nat -A dn8_pre -i $SIF -p icmp -d $DNI -j DNAT --to-destination $DNC ;;
+          tcp:[0-9]*|udp:[0-9]*) dnat_add "$_e" -t nat -A dn8_pre -i $SIF -p ${_e%%:*} --dport ${_e#*:} -d $DNI -j DNAT --to-destination $DNC ;;
+          *) dn_item "$_e" "port forward: '$_e' in ap_fwd not understood, skipped" ;;
         esac
       done
     fi
+    IPTQ=
     if [ $_dnf = 1 ]; then
-      DNC=x; DNI=x; $BB rm -f /dev/.dn8-ap-dnat; blog "port forward: a rule did not go in -> again next round"; return 1
+      DNC=x; DNI=x; $BB rm -f /dev/.dn8-ap-dnat
+      dn_say A2 "port forward: a rule still got 'Try again' after 5 tries -> again every round, logged once while it lasts"; return 1
     fi
     blog "port forward: $DNI on $SIF -> comma $DNC ($AP_FWD)"
-  else DNC=; DNI=; fi
+  else IPTQ=; DNC=; DNI=; fi
+  [ -n "$DNFAIL" ] && { blog "port forward: list set again after the earlier failure ($DNFAIL)"; DNFAIL=; }
   echo "$DNC $DNI" > /dev/.dn8-ap-dnat
 }
 # 핫스팟 쪽 길(고리마다): 핫스팟 대역은 늘 통하게, 당근 인터넷은 핫스팟 공유기로. 핫스팟이 없으면 AP만.
