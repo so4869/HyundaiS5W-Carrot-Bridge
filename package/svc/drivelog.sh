@@ -50,6 +50,10 @@
 #   r9c(17번, 12-04): 저전압 감지 횟수. 고리마다(보통 10초, 기다리는 갈래는 60초) /proc/interrupts의 LOW_BAT_DET·ANT_POWER_ERR
 #      두 줄의 횟수(CPU 합)를 셸 안에서 읽고(새 프로세스 없음), 지난 값과 다를 때만 이 서비스 로그와 기록기 꼬리표 dn8log로 한 줄.
 #      서비스가 시작할 때 0이 아니면 그것도 한 줄(uptime 포함). 알림 없음. 줄을 못 읽으면 조용히 넘어간다.
+#   r9e(12-04): 외부 저장장치(MODE ssd)에 기록하거나 설정 debug=1이면 꼬리표를 가리지 않고 전부 기록한다(all).
+#      헤드유닛 안(MODE int)이고 debug가 1이 아니면 지금처럼 drivelog_tags(기본 5개)만. drivelog_tags=all이면 어디서든 전부.
+#      순정 내비가 브리지가 읽는 5개 밖의 꼬리표에 무엇을 내는지(보호구역 안 방지턱 등) 찾으려는 것. 세션마다 정하고,
+#      기록 중에 debug가 바뀌어 정해지는 꼬리표가 달라지면 그 세션을 끝내고 새 세션으로 다시 시작한다.
 . /data/nemesis/apps/dn8.bridge/lib/common.sh
 
 DPID=/dev/.dn8-drivelog.pid     # /dev = 메모리(재부팅하면 비워짐). 0.3.3: split pid
@@ -82,12 +86,17 @@ dl_kcap() {   # B6: $1 = 무슨 일. 그 일마다 한 번 부른다
   blog "drivelog: kernel lines at uptime $(up) ($1):"
   dmesg 2>/dev/null | $BB grep -iE 'usb|hub|scsi|sd[a-z]|fat|reset|over-current|error|low_bat|undervolt|brown' | $BB tail -60 | while read -r _l; do echo "  k $_l"; done
 }
+# r9e(12-04): 전체 기록에서도 Wi-Fi 줄은 뺀다(핫스팟·AP 이름이 찍힐 수 있는 꼬리표를 :S로 끔). 5종 기록에는 원래 없다
+DL_QUIET="wpa_supplicant:S hostapd:S WifiStateMachine:S WifiService:S WifiMonitor:S WifiConfigStore:S WifiSettings:S WifiHW:S WifiWatchdogStateMachine:S SoftapController:S Tethering:S ConnectivityService:S dhcpcd:S Netd:S SplitConnectivityManager:S"
+dl_eff() {   # r9e: 모드 $1(ssd|int)에서 쓸 꼬리표 -> _EFF. 고리마다 부르므로 변수로 돌려준다(명령 치환의 subshell 없음)
+  if [ "$DL_TAGS" = all ] || [ "$1" = ssd ] || [ "$DEBUG" = 1 ]; then _EFF=all; else _EFF=$DL_TAGS; fi
+}
 rec_start() {   # 0.3.3: 세션 내내 logcat 하나 | split. RP = split pid(→ $DPID), logcat pid → $DLC
   $BB rm -f $DLC
-  if [ "$DL_TAGS" = all ]; then
-    ( logcat -v threadtime -s '*:V' dn8log:V 2>/dev/null & echo $! > $DLC; wait ) | $BB split -b ${DL_CHUNK_MB}m -a 4 /proc/self/fd/0 $SES/logcat- 2>/dev/null &
+  if [ "$DL_EFF" = all ]; then
+    ( logcat -v threadtime -s '*:V' dn8log:V $DL_QUIET 2>/dev/null & echo $! > $DLC; wait ) | $BB split -b ${DL_CHUNK_MB}m -a 4 /proc/self/fd/0 $SES/logcat- 2>/dev/null &
   else
-    ( logcat -v threadtime -s $DL_TAGS dn8log 2>/dev/null & echo $! > $DLC; wait ) | $BB split -b ${DL_CHUNK_MB}m -a 4 /proc/self/fd/0 $SES/logcat- 2>/dev/null &
+    ( logcat -v threadtime -s $DL_EFF dn8log 2>/dev/null & echo $! > $DLC; wait ) | $BB split -b ${DL_CHUNK_MB}m -a 4 /proc/self/fd/0 $SES/logcat- 2>/dev/null &
   fi
   RP=$!; echo $RP > $DPID
   _w=0; while [ $_w -lt 5 ] && [ ! -s $DLC ]; do sleep 1; _w=$(( _w + 1 )); done
@@ -130,7 +139,7 @@ dl_info() {
     echo "package: $($BB grep -s '^package-version=' $P/NEMESIS.data)"
     echo "bridge awk md5: $($BB md5sum $P/bin/bridge.awk 2>/dev/null | $BB cut -c1-32)"
     echo "tiles: $TILES"
-    echo "tags: $DL_TAGS (+dn8log)  file: ${DL_CHUNK_MB}MB (logcat | split, join = cat in name order)  mode: $MODE  seq: $SEQ"
+    echo "tags: $DL_EFF (+dn8log; drivelog_tags $DL_TAGS, debug $DEBUG)  file: ${DL_CHUNK_MB}MB (logcat | split, join = cat in name order)  mode: $MODE  seq: $SEQ"
     echo "config:"; $BB grep -v -E '^\s*(#|$)' $C/config 2>/dev/null
   } > $SES/info.txt 2>/dev/null
 }
@@ -228,7 +237,7 @@ dl_cfg() {
   case "$DL_INT_MB" in ''|*[!0-9]*) DL_INT_MB=256 ;; esac
 }
 
-SES=; VOL=; MODE=; LSZ=; LGROW=0; RETRY=0; FULLTOAST=0; T=0; RP=; SEQ=
+SES=; VOL=; MODE=; LSZ=; LGROW=0; RETRY=0; FULLTOAST=0; T=0; RP=; SEQ=; DL_EFF=
 dl_seq() {   # 다음 세션 번호(6자리). 파일이 없거나 깨졌으면 1부터. 차의 sh는 32비트지만 세션 수라 넘칠 일 없음
   _s=$($BB cat $SEQF 2>/dev/null); case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
   _s=$(( $($BB expr "$_s" + 0) + 1 )); [ $_s -gt 999999 ] && _s=1
@@ -288,6 +297,7 @@ while :; do
     [ "$MODE" = ssd ] && [ "$_mode" = int ] && dl_kcap "SSD volume gone"
     dl_stop "target changed ($MODE -> $_mode)"
   fi
+  if [ -n "$SES" ]; then dl_eff $MODE; [ "$_EFF" != "$DL_EFF" ] && dl_stop "tags changed ($DL_EFF -> $_EFF)"; fi   # r9e
   if [ $_mode = ssd ] && dl_full $_v; then
     [ -n "$SES" ] && dl_stop "volume free space under 5%"
     [ "$(state_get drivelog)" = full ] || { state_set drivelog full; blog "drivelog: volume free space under 5% -> not recording (nothing deleted)"; }
@@ -309,12 +319,13 @@ while :; do
     if [ $MODE = ssd ]; then SES=$VOL/dn8log/$SEQ-$($BB date '+%Y%m%d-%H%M%S')-${_b%%-*}
     else SES=$INT/$SEQ-$($BB date '+%Y%m%d-%H%M%S')-${_b%%-*}; fi
     if ! mkdir -p $SES 2>/dev/null; then blog "drivelog: cannot create $SES"; SES=; RETRY=$(( $(up) + 60 )); sleep 10; continue; fi
+    dl_eff $MODE; DL_EFF=$_EFF
     dl_info
     rec_start
     LSZ=; LGROW=$(up); T=0
     state_set drivelog "on $SES"
     $BB grep -q '^fault=drivelog-stalled$' $C/state && state_set fault ""
-    blog "drivelog: recording ($MODE) to $SES (tags: $DL_TAGS +dn8log, logcat | split ${DL_CHUNK_MB}MB files)"
+    blog "drivelog: recording ($MODE) to $SES (tags: $DL_EFF +dn8log, logcat | split ${DL_CHUNK_MB}MB files)"
     if [ $MODE = ssd ]; then toast "주행 기록 → SSD"; else toast "주행 기록 → 헤드유닛 (SSD 없음)"; fi   # r9: 시작할 때마다
     [ $MODE = ssd ] && dl_migrate
   fi
