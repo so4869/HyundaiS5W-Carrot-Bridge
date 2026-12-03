@@ -1,4 +1,4 @@
-# dn8-bridge v0.6.5r3 (2026-12-04): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
+# dn8-bridge v0.6.6r6 (2026-12-04): 순정 내비 logcat 줄 -> 당근(carrotpilot) TCP 7712용 JSON 한 줄.
 #   v0.6: 도로 제한속도 조회(limit.awk v1)를 이 스크립트 안으로 합침. logcat 1개 -> awk 1개 -> nc 1개.
 #   v0.6.1: CPU 줄이기 2건(쓰지 않는 CoNA 줄을 맨 앞에서 버림, 링크 단위 범위 검사) + 도로 제한속도가 바뀔 때 RL_BURST번 보냄.
 #   v0.6.2: UDP 7706용 출력(WRAP=0) + 묶은 칸 파일(TLEVELS) 읽기.
@@ -8,6 +8,10 @@
 #           보호구역 상한을 알려진 제한(구역 카메라 -> 순정 지도)으로, 구역 안 제한 0 카메라가 상한을 지우던 것 고침.
 #           r3: 기억 시간 40초·정지 중 안 셈, 40 넘는 구역 카메라는 15 m 안에서 찍혀야, 순정 지도 상한 끔(ZONE_MAP),
 #               거리 0 카메라는 후보에서 뺌, 기억 거리를 마지막 방지턱 줄 시각부터 줄임.
+#   v0.6.6: 보호구역 안 방지턱을 순정 앞길 목록(ClusterService ADASIS 줄)으로 찾음(순정 칸은 구역에 묶여 방지턱을 못 알림).
+#           r2: 순정 방지턱이 15 m 안에서 다른 항목(구역 등)으로 바뀔 때도 목록의 같은 방지턱을 지움, 달리는데 위치가 안 가면 목록 버림.
+#           r3: 새 경로 뒤 위치 줄이 없으면 HZ_GAP초 뒤 버림. r4: BMEM_SCALE 설명 고침(값 0.95는 그대로).
+#           r6: 거리 0 위치 줄을 차속으로 채우던 것(r3~r5)을 뺌: 그 동안 순정 위치도 안 나아갔음(아래 HZ).
 #
 # 쓰는 법(차):  M=dn8mark-$$; log -t dn8bridge $M
 #               logcat -v threadtime -s ExSL ClusterService SystemService CoNA dn8bridge \
@@ -54,9 +58,33 @@
 #   BUMP_MARGIN  방지턱을 주 항목으로 올리는 차이(km/h)                                            기본 3
 #   BMEM_MAX(150 m) BMEM_SEC(40) BMEM_SCALE(0.95): 순정이 방지턱(safeType 1)을 보호구역(13)으로 곧바로 덮었을 때,
 #     마지막 거리가 BMEM_MAX 이하이고 차속을 알면 기억한다. 남은 거리는 마지막 방지턱 줄 시각(1초 안이면)부터
-#     차속 x 시간 x BMEM_SCALE로 줄인다(계기 속도가 실제보다 높아 거리가 빨리 줄어드니 늦게 풀리는 쪽).
+#     차속 x 시간 x BMEM_SCALE로 줄인다. 로그 차속으로 셈한 거리는 순정 위치 거리보다 약 4.6% 짧고(실측 1.046),
+#     0.95는 그 위에 더 늦게 풀리게 하는 여유다.
 #     BMEM_SEC초(정지 중에는 안 셈: 마지막 정지 뒤부터)가 지나거나, "항목 없음"이 오거나,
 #     새 방지턱이 오거나, 추정 거리가 0 이하이면 버린다.
+#   HZ           1이면 보호구역 안에서 앞길 목록(ClusterService NaviCluster.updateSTD_* 줄, ADASIS v2)의 방지턱을 쓴다  기본 1
+#                순서: 순정 방지턱 알림(safeType 1) -> 없으면 (구역 안) 앞길 목록과 기억한 방지턱(BMEM) 중 가까운 쪽.
+#                단 기억 거리가 BUMP_END 이하로 내려가면 목록 쪽을 쓴다(같은 방지턱에서 풀렸다 다시 걸리지 않게).
+#                순정 방지턱 알림이 "지남"(15 m 안에서 끝남)이면 목록의 앞 HZ_DUP m 안 방지턱도 지운다(목록이 순정보다
+#                조금 길어서, 순정이 지났다고 한 방지턱을 목록이 몇 m 더 들고 있다가 다시 거는 것을 막음).
+#                순정 방지턱 알림이 15 m 안에서 다른 항목(보호구역 13 등)으로 바뀔 때도 같이 지운다(남은 거리는 기억이 맡음).
+#                POS offset = 직전 POS 뒤로 간 거리 m, PROLONG(value 6 = 과속방지턱) offset = 보낸 순간 차에서 방지턱까지 m.
+#                SEG offset 0(retransmission 0) = 새 경로: 목록을 비우고 다시 받는다. 시작을 못 본 경로는 쓰지 않는다.
+#                POS·PROLONG의 cyclicCounter가 +1이 아니거나(같은 값 반복 포함) POS가 HZ_GAP초 끊기면 목록을 버린다
+#                (다음 새 경로까지 없음). PROLONG은 profiletype 16·value 6만 방지턱으로 받는다.
+#                차속 > 10 km/h인데 offset 0인 위치 줄만 HZ_GAP초 넘게 이어져도 버린다(거리가 안 가는 위치 줄은 없는 것과 같음).
+#                그보다 짧은 0은 그대로(간 거리 0) 두고 차속으로 채우지 않는다. 기록(12-04): 새 경로 직전이 아닌 거리 0 줄
+#                8줄에서 그 앞뒤 순정 알림의 남은 거리 감소 / 차속 거리가 0 다섯, 0.11~0.33 셋(보통 위치 줄 구간은 가운데
+#                1.03). 뒷줄이 있는 10묶음 중 6개는 앞줄이 차속보다 4.5~10.8 m 더 간 뒤의 0이었다. 곧 거리 0은 대개 앞줄
+#                넘침의 되갚음이고 순정 위치도 안 나아간 것이라, 채우면 목록이 순정보다 앞선다(일찍 놓음).
+#                차속 10 이하의 0은 위 HZ_GAP초 셈에 넣지 않는다(반올림으로 정상일 수 있음).
+#                새 경로 뒤 HZ_GAP초 안에 위치 줄이 없어도 버린다.
+#                달리는 중 새 경로가 오면 앞 목록을 비운다(기록 17번, 앞 방지턱 40개 중 38개는 새 경로에 다시 안 왔고
+#                그 자리에서 순정도 방지턱을 알리지 않았다: 길이 바뀐 것). 그때 "horizon: new path (dropped N)".
+#   HZ_GAP(3.5 s) HZ_DUP(15 m: 이 안의 두 방지턱은 하나로) HZ_KEEP(30 m: 지난 뒤 이만큼 가면 지움)
+#   HZ_PAST      목록 거리가 BUMP_END+1 m 이하가 되면 BUMP_END+1로 고정해 보내고(방지턱 속도 유지), 목록상 지나서
+#                이만큼(m) 더 가면 놓는다. 다가갈 때는 목록 거리 그대로. 목록이 순정보다 이미 조금 길어서
+#                (마지막 행 p50 +3 m) 0이어도 방지턱 뒤에 놓는다(12-04 결정)                                   기본 0
 #   UNKNOWN_LIMIT 도로 제한속도를 모를 때 보낼 값(0이면 당근이 30으로 처리)    기본 0
 #   HB           보내는 최소 주기(초)                                         기본 1
 #   RL_BURST     도로 제한속도 값이 바뀐 패킷을 이 횟수만큼 이어서 보냄(1 = 한 번만)        기본 6
@@ -169,6 +197,34 @@ function zone_limit(   z, why) {
 function zone_leave(why) {
   zone = 0; zone_none_t = 0; zone_cam = 0; zone_lim_v = -1
   dbg("school zone: left" why); mark()
+}
+
+function hz_drop(why) {
+  if (hz_ok) { dbg("horizon: list dropped (" why ", " hz_n " bump(s))"); mark() }
+  hz_ok = 0; hz_n = 0
+}
+
+function hz_pass(   i, r, n) {
+  # 순정 방지턱 알림이 "지남"으로 끝남: 목록에서 앞 HZ_DUP m 안의 방지턱도 지난 것으로 지운다(같은 방지턱 되걸림 막기)
+  n = 0
+  for (i = 1; i <= hz_n; i++) {
+    r = hz_b[i] - hz_odo
+    if (r > -HZ_KEEP && r <= HZ_DUP) { hz_b[i] = hz_b[hz_n]; hz_n--; i--; n++ }
+  }
+  if (n) dbg("horizon: " n " bump(s) passed with navi")
+}
+
+function hz_ahead(   i, r, b) {
+  # 목록에서 가장 가까운 앞 방지턱까지 남은 거리 m. 지났어도 HZ_PAST m 안이면 BUMP_END+1(방지턱 속도 유지).
+  # 없으면 -1. 지난 지 HZ_KEEP m 넘은 것은 지운다.
+  b = -1
+  for (i = 1; i <= hz_n; i++) {
+    r = hz_b[i] - hz_odo
+    if (r < -HZ_KEEP) { hz_b[i] = hz_b[hz_n]; hz_n--; i--; continue }
+    if (r <= BUMP_END + 1) { if (r <= -HZ_PAST) continue; r = BUMP_END + 1 }
+    if (b < 0 || r < b) b = r
+  }
+  return b
 }
 
 function bmem_drop(why) {
@@ -419,10 +475,17 @@ function emit(   sdi, lim, dist, bt, bs, bd, pt, pd, rl, rc, js, nrep, camv, tc,
   who = "none"
   if (camv && (!zv || tc <= tz)) who = "camera"
   else if (zv) who = "zone"
-  # 후보 3: 방지턱(순정이 알려 주는 중이거나 기억한 것)
+  # 후보 3: 방지턱(순정이 알려 주는 중 -> 아니면 구역 안 앞길 목록과 기억한 것 중 가까운 쪽)
   bdist = -1
   if (safe_on && safe_type == 1) bdist = safe_dist
-  else if (bmem_on) bdist = int(bmem_d)
+  else {
+    if (HZ && zone && hz_ok && (hz_x = hz_ahead()) >= 0) {
+      bdist = int(hz_x)
+      if (!hz_used) { dbg("horizon: bump in school zone at " bdist " m"); hz_used = 1 }
+    }
+    if (bmem_on && (bdist < 0 || (int(bmem_d) < bdist && int(bmem_d) > BUMP_END))) bdist = int(bmem_d)
+  }
+  if (bdist < 0 || !(HZ && zone)) hz_used = 0
   if (bdist > BUMP_END && rc > 1) {
     pt = 22; pd = bdist
     if (who != "none") {   # 올릴 때는 3 km/h 이상 낮아야, 내릴 때는 다른 후보가 더 낮아지면 곧바로(뒤에 뜬 카메라도 비교)
@@ -493,6 +556,13 @@ BEGIN {
   ZONE_MAX += 0; ZONE_CAM += 0; CR_SF += 0; CR_DECEL += 0; CR_END += 0; BUMP_SPEED += 0; BUMP_TIME += 0; BUMP_END += 0
   BUMP_MARGIN += 0; BMEM_MAX += 0; BMEM_SEC += 0; BMEM_SCALE += 0; ZONE_MAP += 0
   zone_cam = 0; zone_lim_v = -1; bmem_on = 0; bmem_d = 0; bmem_t = 0; bmem_lt = 0; bmain = 0; main_who = "none"
+  if (HZ == "") HZ = 1
+  if (HZ_GAP == "") HZ_GAP = 3.5
+  if (HZ_DUP == "") HZ_DUP = 15
+  if (HZ_KEEP == "") HZ_KEEP = 30
+  if (HZ_PAST == "") HZ_PAST = 0
+  HZ += 0; HZ_GAP += 0; HZ_DUP += 0; HZ_KEEP += 0; HZ_PAST += 0
+  hz_ok = 0; hz_n = 0; hz_odo = 0; hz_pos_t = 0; hz_pi = 0; hz_cc_pos = -1; hz_cc_long = -1; hz_used = 0; hz_mv_t = 0
   if (UNKNOWN_LIMIT == "") UNKNOWN_LIMIT = 0
   if (HB == "") HB = 1
   if (RL_BURST == "") RL_BURST = 6
@@ -559,10 +629,12 @@ cona {
   t += 0; st += 0; rd += 0
   if (t == 2 || st == 0) {
     # 항목 없음: 통과와 취소가 같은 모양이다. 어느 쪽이든 내린다.
+    if (safe_on && safe_type == 1 && safe_dist <= 15 && hz_n > 0) hz_pass()
     if (safe_on) safe_clear(safe_dist <= 15 ? "passed" : "cancelled")
     if (zone && zone_none_t == 0) zone_none_t = now
     if (bmem_on) bmem_drop("item none")
   } else {
+    if (safe_on && safe_type == 1 && st != 1 && safe_dist <= 15 && hz_n > 0) hz_pass()
     if (safe_on && safe_type == 1 && st == 13) {
       if (safe_dist <= BMEM_MAX && speed >= 0) {
         bmem_drop("replaced"); bmem_on = 1; bmem_d = safe_dist; bmem_t = now; bmem_lt = (now - safe_t <= 1) ? safe_t : now
@@ -612,6 +684,32 @@ cona {
   }
 }
 
+HZ && !cona && index($0, "NaviCluster.updateSTD_") > 0 {
+  if (index($0, "updateSTD_POS_P_Info()") > 0) {
+    o = kv($0, "offset"); c = kv($0, "cyclicCounter")
+    if (hz_cc_pos >= 0 && c != (hz_cc_pos + 1) % 4) hz_drop("position counter " hz_cc_pos " -> " c)
+    hz_cc_pos = c; hz_pi = kv($0, "pathIndex"); hz_pos_t = now
+    if (o > 0 || speed <= 10) hz_mv_t = now
+    else if (hz_ok && now - hz_mv_t > HZ_GAP) hz_drop("position stuck " int(now - hz_mv_t) " s")
+    if (hz_ok && o > 0) { hz_odo += o; if (hz_n > 0) hz_ahead(); if (hz_used) mark() }
+  } else if (index($0, "updateSTD_SEG_E_SPEED5_Info()") > 0) {
+    if (kv($0, "offset") == 0 && kv($0, "retransmission") == 0) {
+      if (!hz_ok) dbg("horizon: new path")
+      else if (hz_n > 0) dbg("horizon: new path (dropped " hz_n ")")
+      hz_ok = 1; hz_n = 0; hz_odo = 0; hz_cc_long = -1; hz_mv_t = now; hz_pos_t = now
+    }
+  } else if (index($0, "updateSTD_PROLONG_E_Info()") > 0) {
+    c = kv($0, "cyclicCounter")
+    if (hz_cc_long >= 0 && c != (hz_cc_long + 1) % 4) hz_drop("profile counter " hz_cc_long " -> " c)
+    hz_cc_long = c
+    if (hz_ok && kv($0, "value") == 6 && kv($0, "profiletype") == 16 && kv($0, "pathIndex") == hz_pi) {
+      o = hz_odo + kv($0, "offset")
+      for (i = 1; i <= hz_n; i++) if (hz_b[i] - o <= HZ_DUP && o - hz_b[i] <= HZ_DUP) break
+      if (i > hz_n) { hz_n++; hz_b[hz_n] = o; if (zone) mark() }
+    }
+  }
+}
+
 !cona && index($0, "Vehicle Speed Changed to") > 0 {
   i = index($0, "Changed to :")
   if (i > 0) { speed = substr($0, i + 12) + 0 }
@@ -622,6 +720,9 @@ cona {
 
   # 보호구역 상태 해제: "항목 없음"이 ZONE_OFF초 이어지면 구역을 벗어난 것으로 본다
   if (zone && zone_none_t > 0 && now - zone_none_t >= ZONE_OFF) zone_leave("")
+
+  # 앞길 목록: POS가 HZ_GAP초 넘게 없으면 버린다(다음 새 경로까지 없음)
+  if (hz_pos_t > 0 && now - hz_pos_t > HZ_GAP) { hz_drop("no position " int(now - hz_pos_t) " s"); hz_pos_t = 0 }
 
   # 기억한 방지턱: 차속으로 남은 거리를 줄인다
   if (bmem_on) {
