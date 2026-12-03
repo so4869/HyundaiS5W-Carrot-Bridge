@@ -47,6 +47,9 @@
 #       drivelog_internal=0|1(기본 0, 12-01 결정: SSD가 없을 때 헤드유닛 안에 상세 기록할지. 1이면 /data/nemesis/dn8/dlint/에
 #       drivelog_internal_mb(기본 256MB) 상한으로 쓰고(B4: 넘으면 dlint 안의 우리 이름 묶음 파일만 오래된 것부터 지움),
 #       /data 남은 공간 300MB 미만이면 멈춤. SSD가 꽂히면 SSD로 바꿔 쓰고 헤드유닛 안 기록은 파일마다 md5 확인 후 SSD로 옮긴다).
+#   r9c(17번, 12-04): 저전압 감지 횟수. 고리마다(보통 10초, 기다리는 갈래는 60초) /proc/interrupts의 LOW_BAT_DET·ANT_POWER_ERR
+#      두 줄의 횟수(CPU 합)를 셸 안에서 읽고(새 프로세스 없음), 지난 값과 다를 때만 이 서비스 로그와 기록기 꼬리표 dn8log로 한 줄.
+#      서비스가 시작할 때 0이 아니면 그것도 한 줄(uptime 포함). 알림 없음. 줄을 못 읽으면 조용히 넘어간다.
 . /data/nemesis/apps/dn8.bridge/lib/common.sh
 
 DPID=/dev/.dn8-drivelog.pid     # /dev = 메모리(재부팅하면 비워짐). 0.3.3: split pid
@@ -234,13 +237,41 @@ dl_seq() {   # 다음 세션 번호(6자리). 파일이 없거나 깨졌으면 1
 }
 INT=/data/nemesis/dn8/dlint     # 헤드유닛 안 상세 기록 자리(drivelog_internal=1일 때만)
 INT_MINFREE_MB=300
+IRQ_LAST=
+irq_read() {   # IRQ_NOW = "<LOW_BAT_DET 횟수> <ANT_POWER_ERR 횟수>" (줄이 없으면 -). 셸 안에서만 읽음(새 프로세스 없음)
+  _lb=-; _ap=-
+  [ -r /proc/interrupts ] || { IRQ_NOW="- -"; return 0; }
+  while read -r _l; do
+    case "$_l" in *LOW_BAT_DET*|*ANT_POWER_ERR*) ;; *) continue ;; esac
+    set -- $_l; shift; _s=0     # " 40:  2  0  0  0  GIC 40 LOW_BAT_DET_4_5V" → 숫자 칸(CPU마다)만 더함
+    while [ $# -gt 0 ]; do case "$1" in ''|*[!0-9]*) break ;; esac; _s=$(( _s + $1 )); shift; done
+    case "$_l" in *LOW_BAT_DET*) _lb=$_s ;; *) _ap=$_s ;; esac
+  done < /proc/interrupts
+  IRQ_NOW="$_lb $_ap"
+}
+irq_note() { blog "power irq: $1"; /system/bin/log -t dn8log "power irq: $1" 2>/dev/null; }
+irq_check() {   # 고리마다 한 번. 바뀔 때만 한 줄(그때만 date·log 두 프로세스)
+  irq_read
+  case "$IRQ_NOW" in *-*) return 0 ;; esac     # 못 읽음: 조용히 넘어감(지난 값 그대로)
+  read _iu _ix < /proc/uptime; _iu=${_iu%%.*}
+  if [ -z "$IRQ_LAST" ]; then                  # 이 서비스가 시작해서 처음 읽은 값
+    IRQ_LAST=$IRQ_NOW
+    [ "$IRQ_NOW" = "0 0" ] || irq_note "at service start (uptime $_iu): LOW_BAT_DET_4_5V ${IRQ_NOW% *} ANT_POWER_ERR ${IRQ_NOW#* }"
+    return 0
+  fi
+  [ "$IRQ_NOW" = "$IRQ_LAST" ] && return 0
+  irq_note "changed at uptime $_iu: LOW_BAT_DET_4_5V ${IRQ_LAST% *} -> ${IRQ_NOW% *}, ANT_POWER_ERR ${IRQ_LAST#* } -> ${IRQ_NOW#* }"
+  IRQ_LAST=$IRQ_NOW
+}
 [ -n "$DL_LIB" ] && return 0    # 차 안 시험이 함수만 읽을 때
 # A3: 예전 기록기(업데이트·재시작 전 이 서비스가 띄운 logcat·split)가 살아 있으면 끝낸다. 브리지 logcat은 dl_ours가 거른다.
 for _p in $($BB grep -s -l -E "[l]ogcat|[s]plit" /proc/[0-9]*/cmdline 2>/dev/null | $BB cut -d/ -f3); do
   dl_ours $_p && kill $_p 2>/dev/null && blog "drivelog: stopped a previous recorder process pid $_p"
 done
 rm -f $DPID $DLC
+irq_check     # r9c: 시작할 때 0이 아니면 한 줄
 while :; do
+  irq_check   # r9c: 바뀌었을 때만 한 줄(아래 어느 갈래로 가든 고리마다 한 번)
   cfg_load; dl_cfg
   if [ "$DRIVELOG" != 1 ]; then dl_alive && dl_stop "drivelog=0"; sleep 10; continue; fi
   # 기록할 곳: SSD(dn8log 표시가 있는 볼륨)가 먼저. 없으면 설정 drivelog_internal=1일 때만 헤드유닛 안(작은 상한).

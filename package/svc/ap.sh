@@ -37,13 +37,33 @@ hostapd_alive() { pidfile_alive $HPID $CONF; }
 dnsmasq_alive() { pidfile_alive $DPID "interface=$AIF"; }
 ap_sig() { echo "$(bootid) $PKGV $SELF_MD5 $($BB md5sum $APC 2>/dev/null | $BB cut -c1-32) $AP_CH $AP_FWD"; }
 # ---------- 우리 체인 ----------
-jump_del() { while iptables "$@" 2>/dev/null; do :; done; }    # 같은 점프가 여러 개 있어도 다 지움
-chain_new() {   # $1 = 표, $2 = 체인, $3 = 걸 순정 체인. 비운 채로 맨 앞에 점프 하나
-  iptables -t $1 -N $2 2>/dev/null; iptables -t $1 -F $2 || return 1
-  jump_del -t $1 -D $3 -j $2
-  iptables -t $1 -I $3 1 -j $2
+# r9c(16번): 규칙을 바꾸는 iptables는 모두 ipt로. 12-02 16:53 AP 시작 때 다른 프로세스(netd 등)가 같은 표를 동시에 바꿔
+# 커널이 EAGAIN("iptables: Try again.")을 돌려줬다. 그 명령은 통째로 안 들어간 것이라 같은 명령을 다시 해도 겹치지 않는다.
+# "Try again"일 때만 0.2초 뒤 다시, 모두 5번까지. 차의 iptables 1.4.11.1에는 -w가 없다(붙이면 모든 명령이 실패).
+# 돌려주는 값: 0 = 됨, 1 = 보통 실패(없는 것 지우기 등, 전과 같음. 출력은 전처럼 stderr로), 2 = 5번 내내 Try again.
+ipt_where() { _iwt=filter; [ "$1" = -t ] && { _iwt=$2; shift 2; }; echo "$_iwt $1 $2"; }   # 표·동작·체인만(주소는 안 적음)
+ipt() {
+  _ipn=1
+  while :; do
+    _ipo=$(iptables "$@" 2>&1) && { [ $_ipn -gt 1 ] && blog "iptables: ok on try $_ipn ($(ipt_where "$@"))"; return 0; }
+    case "$_ipo" in
+      *"Try again"*) ;;
+      *) [ -n "$_ipo" ] && echo "$_ipo" >&2; return 1 ;;
+    esac
+    [ $_ipn -ge 5 ] && { blog "iptables: still 'Try again' after 5 tries ($(ipt_where "$@"))"; return 2; }
+    _ipn=$((_ipn + 1)); $BB usleep 200000
+  done
 }
-chain_del() { jump_del -t $1 -D $3 -j $2; iptables -t $1 -F $2 2>/dev/null; iptables -t $1 -X $2 2>/dev/null; }
+jump_del() {   # 같은 점프가 여러 개 있어도 다 지움. 0 = 더 없음, 1 = Try again으로 다 못 지움(r9c)
+  while :; do ipt "$@" 2>/dev/null; _jdr=$?; [ $_jdr = 0 ] || break; done   # (while 뒤의 $?는 조건 값이 아니라서 따로 받음)
+  [ $_jdr = 1 ]
+}
+chain_new() {   # $1 = 표, $2 = 체인, $3 = 걸 순정 체인. 비운 채로 맨 앞에 점프 하나. 하나라도 안 되면 1
+  ipt -t $1 -N $2 2>/dev/null; ipt -t $1 -F $2 || return 1
+  jump_del -t $1 -D $3 -j $2 || return 1      # r9c: 옛 점프를 다 지웠을 때만 건다(점프 둘 방지)
+  ipt -t $1 -I $3 1 -j $2 || return 1         # r9c: 전엔 확인 안 함(빠지면 체인이 안 걸림)
+}
+chain_del() { jump_del -t $1 -D $3 -j $2; ipt -t $1 -F $2 2>/dev/null; ipt -t $1 -X $2 2>/dev/null; }   # 실패해도 계속(다음 시작이 다시 정리)
 rules_down() {
   chain_del nat dn8_pre PREROUTING; chain_del nat dn8_post POSTROUTING
   chain_del filter dn8_in INPUT; chain_del filter dn8_fwd FORWARD
@@ -53,21 +73,22 @@ rules_down() {
 }
 rules_up() {   # AP를 띄우기 전에 한 번(N1: 막는 규칙이 맨 먼저, ip_forward는 맨 끝)
   rules_down
+  # r9c: 모든 줄을 확인한다. 하나라도 안 되면 시작 실패 → 10초 뒤 통째로 다시(rules_down부터)
   chain_new filter dn8_fwd FORWARD || return 1
-  iptables -A dn8_fwd -i $AIF -o $SIF -j ACCEPT
-  iptables -A dn8_fwd -i $SIF -o $AIF -j ACCEPT
-  iptables -A dn8_fwd -i $AIF -j DROP || return 1          # AP → wlan0 아닌 곳(rmnet 등)
-  iptables -A dn8_fwd -o $AIF -j DROP                       # wlan0 아닌 곳 → AP
+  ipt -A dn8_fwd -i $AIF -o $SIF -j ACCEPT || return 1
+  ipt -A dn8_fwd -i $SIF -o $AIF -j ACCEPT || return 1
+  ipt -A dn8_fwd -i $AIF -j DROP || return 1          # AP → wlan0 아닌 곳(rmnet 등)
+  ipt -A dn8_fwd -o $AIF -j DROP || return 1          # wlan0 아닌 곳 → AP
   # P4: AP에서 유닛 자신으로 오는 것은 DHCP(67), 당근 상태(7705), 핑, 유닛이 연 연결의 답만 받고 나머지는 버린다
   # (INPUT 정책이 ACCEPT라 이게 없으면 AP에 붙은 기기가 0.0.0.0에 열린 순정 서비스에 다 닿는다)
   chain_new filter dn8_in INPUT || return 1
-  iptables -A dn8_in -i $AIF -m state --state ESTABLISHED,RELATED -j ACCEPT || return 1
-  iptables -A dn8_in -i $AIF -p udp --dport 67 -j ACCEPT
-  iptables -A dn8_in -i $AIF -p udp --dport 7705 -j ACCEPT
-  iptables -A dn8_in -i $AIF -p icmp -j ACCEPT
-  iptables -A dn8_in -i $AIF -j DROP || return 1
+  ipt -A dn8_in -i $AIF -m state --state ESTABLISHED,RELATED -j ACCEPT || return 1
+  ipt -A dn8_in -i $AIF -p udp --dport 67 -j ACCEPT || return 1
+  ipt -A dn8_in -i $AIF -p udp --dport 7705 -j ACCEPT || return 1
+  ipt -A dn8_in -i $AIF -p icmp -j ACCEPT || return 1
+  ipt -A dn8_in -i $AIF -j DROP || return 1
   chain_new nat dn8_post POSTROUTING || return 1
-  iptables -t nat -A dn8_post -s $NET.0/24 -o $SIF -j MASQUERADE
+  ipt -t nat -A dn8_post -s $NET.0/24 -o $SIF -j MASQUERADE || return 1
   chain_new nat dn8_pre PREROUTING || return 1
   # AP 대역 경로는 kpp0가 올라와야 들어간다(꺼져 있으면 "Network is down"). 새로 띄울 때는 ap_start가 ifconfig up 뒤에 다시 넣는다(r4)
   ip route replace $NET.0/24 dev $AIF table $T 2>/dev/null
@@ -84,20 +105,27 @@ rules_up() {   # AP를 띄우기 전에 한 번(N1: 막는 규칙이 맨 먼저,
 #   그래서 당근이 AP에 붙어 있는 동안에는 핫스팟 쪽에서 유닛의 원격 셸(2323)에 못 들어간다.
 #   (유닛이 연 연결의 답 — DNS, DHCP 연장, 브리지 — 은 conntrack이 돌려주므로 넘기기에 안 걸린다)
 # ap_fwd=<목록>: "tcp:22 tcp:7000 udp:1234 icmp"처럼 적은 것만.
+# r9c: 하나라도 안 되면 DNC/DNI를 x로 두어(어떤 값과도 다름) 다음 고리(5초)에 -F부터 다시 한다(중복 없음).
+#   전엔 실패해도 "했다"고 기억해서 다음 주소 변화까지 그 포트가 빠진 채였다. -F가 안 되면 덧붙이지 않는다.
 dnat_set() {   # $1 = 당근 주소, $2 = 유닛의 wlan0 주소(둘 중 하나라도 비면 지움)
-  iptables -t nat -F dn8_pre 2>/dev/null
-  DNC=$1; DNI=$2
+  if ! ipt -t nat -F dn8_pre 2>/dev/null; then
+    DNC=x; DNI=x; $BB rm -f /dev/.dn8-ap-dnat; blog "port forward: could not clear the list -> again next round"; return 1
+  fi
+  DNC=$1; DNI=$2; _dnf=0
   if [ -n "$DNC" ] && [ -n "$DNI" ]; then
     if [ "$AP_FWD" = all ]; then
-      iptables -t nat -A dn8_pre -i $SIF -d $DNI -j DNAT --to-destination $DNC
+      ipt -t nat -A dn8_pre -i $SIF -d $DNI -j DNAT --to-destination $DNC || _dnf=1
     else
       for _e in $AP_FWD; do
         case "$_e" in
-          icmp) iptables -t nat -A dn8_pre -i $SIF -p icmp -d $DNI -j DNAT --to-destination $DNC ;;
-          tcp:[0-9]*|udp:[0-9]*) iptables -t nat -A dn8_pre -i $SIF -p ${_e%%:*} --dport ${_e#*:} -d $DNI -j DNAT --to-destination $DNC ;;
+          icmp) ipt -t nat -A dn8_pre -i $SIF -p icmp -d $DNI -j DNAT --to-destination $DNC || _dnf=1 ;;
+          tcp:[0-9]*|udp:[0-9]*) ipt -t nat -A dn8_pre -i $SIF -p ${_e%%:*} --dport ${_e#*:} -d $DNI -j DNAT --to-destination $DNC || _dnf=1 ;;
           *) blog "port forward: '$_e' in ap_fwd not understood, skipped" ;;
         esac
       done
+    fi
+    if [ $_dnf = 1 ]; then
+      DNC=x; DNI=x; $BB rm -f /dev/.dn8-ap-dnat; blog "port forward: a rule did not go in -> again next round"; return 1
     fi
     blog "port forward: $DNI on $SIF -> comma $DNC ($AP_FWD)"
   else DNC=; DNI=; fi
