@@ -1,0 +1,21 @@
+# 만든 것
+/build/
+__pycache__/
+*.pyc
+.DS_Store
+
+# 이 레포 밖에서 만든 바이너리(.ko, 정적 ARM 실행 파일). md5로만 고정한다(package/PINS)
+/prebuilt/
+
+# 내 환경 값(주소, 토큰, 자료 폴더 경로)
+/local.mk
+/tools/local.conf
+remote.token
+wifi.conf
+
+# 주행 기록·재생 입력(위치가 들어 있음). 합성 입력만 넣는다
+*.in
+!/tests/replay/synth/*.in
+*.dbg
+*.rlog
+*.pkl
