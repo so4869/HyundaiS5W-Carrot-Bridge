@@ -1,4 +1,4 @@
-# S5W-Bridge: 설치용 zip 만들기와 시험.  내 환경 값은 local.mk(깃에 안 들어감)에 둔다. local.mk.example 참고.
+# HyundaiS5W-Carrot-Bridge: 설치용 zip 만들기와 시험.  내 환경 값은 local.mk(깃에 안 들어감)에 둔다. local.mk.example 참고.
 -include local.mk
 PY ?= python3 -I
 
