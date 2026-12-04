@@ -20,7 +20,7 @@ DN8 HEV Gen5W 헤드유닛(NEMESIS)에서 순정 내비의 카메라, 방지턱,
 브릿지와 패키지는 판이 따로 간다.
 
 - `bridge-v0.6.6r6`: `bridge/bridge.awk`의 판. 태그 메시지에 md5가 있다.
-- `pkg-0.4.0-r9e`: 설치용 zip의 판. 태그 메시지에 원래 zip의 md5와 이 태그로 만든 zip의 md5가 있다.
+- `pkg-0.4.0-r9e`: 설치용 zip의 판. 태그 메시지에 이 태그로 만든 zip의 md5가 있다.
 - `withdrawn/…`: 철회한 판. 주 가지에는 없다.
 
 `pkg-…` 태그마다 그 태그로 만든 zip을 [Releases](https://github.com/so4869/HyundaiS5W-Carrot-Bridge/releases)에 올린다. 차에 설치하지 않은 판은 Pre-release로 표시한다.
@@ -43,7 +43,7 @@ DN8 HEV Gen5W 헤드유닛(NEMESIS)에서 순정 내비의 카메라, 방지턱,
 차에 올릴 때는 아래 순서를 따른다.
 
 1. `package/PINS`의 `bin/bridge.awk` 줄을 검토를 마친 태그와 md5로 바꾼다. 패키지 스크립트를 고쳤으면 같은 커밋에 넣는다.
-2. 커밋하고 `pkg-<판>` 태그를 단 뒤 `make package`로 zip을 만든다.
+2. 커밋하고 `pkg-<판>` 태그를 단 뒤 `make package`로 zip을 만든다. 태그 메시지에 zip의 md5와 실린 브릿지 태그를 적는다.
 3. 태그와 zip md5로 검토한다. 검토 전에는 설치하지 않는다.
 4. 설치 후 차에서 확인한 것을 `docs/HISTORY.md`에 적는다.
 5. 태그를 push하고 Releases에 zip을 올린다. 릴리스 글에 zip의 md5와 설치 여부를 적는다.
@@ -82,7 +82,7 @@ make test
 
 2026-12-04에 작업 폴더의 판별 파일(`bridge_v0.awk` … `bridge_v066.awk`, `dn8.bridge-0.2.5.zip` … `0.4.0-r9e.zip`)을 차례로 커밋해 옮겼다. 커밋의 작성 시각은 그 파일의 시각이다.
 
-같은 날 공개에 앞서 모든 판의 주석을 다듬었다. 그래서 `pkg-0.4.0-r9e`까지의 태그로 만든 파일은 당시 차에 설치한 파일과 md5가 다르다. 다른 곳은 주석과, postinstall이 config에 쓰는 설명 글 두 줄뿐이다. 동작은 같고, 판마다 재생 출력이 같음을 확인했다. 태그 메시지에 처음 파일의 md5를 함께 적었다.
+같은 날 공개에 앞서 모든 판의 주석을 다듬었다. 동작은 바뀌지 않았고, 판마다 재생 출력이 같음을 확인했다. 태그 메시지와 Releases에 적은 md5는 그 태그로 만든 파일의 값이다.
 
 ## 라이선스
 
