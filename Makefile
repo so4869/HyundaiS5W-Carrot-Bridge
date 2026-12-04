@@ -15,6 +15,6 @@ verify:
 prebuilt:
 	$(PY) tools/mkpkg.py import $(SRC)
 
-# 재생 시험: 합성 입력은 항상, 실제 주행 입력은 DN8_REPLAY_IN·DN8_TILES가 있을 때
+# 재생 시험: 합성 입력은 항상, 실제 주행 입력은 DN8_REPLAY_IN, DN8_TILES가 있을 때
 test:
 	DN8_REPLAY_IN="$(DN8_REPLAY_IN)" DN8_TILES="$(DN8_TILES)" DN8_AWK="$(DN8_AWK)" $(PY) tests/replay/run.py

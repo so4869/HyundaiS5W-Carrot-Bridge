@@ -1,19 +1,19 @@
 # dn8-bridge
 
-DN8 HEV Gen5W 헤드유닛(NEMESIS)에서 순정 내비의 카메라·방지턱·제한속도를 읽어 콤마(당근, carrotpilot)로 보내는 `dn8.bridge` 패키지.
+DN8 HEV Gen5W 헤드유닛(NEMESIS)에서 순정 내비의 카메라, 방지턱, 제한속도를 읽어 콤마(당근, carrotpilot)로 보내는 `dn8.bridge` 패키지.
 
 ## 폴더
 
 | 폴더 | 내용 |
 |---|---|
-| `bridge/bridge.awk` | 순정 내비 logcat 줄 → 당근용 JSON 한 줄. 파일 하나이고 판은 커밋·태그로 남긴다 |
+| `bridge/bridge.awk` | 순정 내비 logcat 줄 -> 당근용 JSON 한 줄. 파일 하나이고 판은 커밋과 태그로 남긴다 |
 | `package/` | NEMESIS 패키지 원본(`NEMESIS.data`, `svc/`, `scripts/`, `lib/`, `bin/*.sh`) |
 | `package/PINS` | zip에 넣을, 이 폴더 밖 파일의 md5(브릿지 판, 드라이버 `.ko`, 정적 ARM 실행 파일) |
 | `native/` | 패키지에 들어가는 ARM 실행 파일의 C 원본 |
-| `roadlimit/` | 공공 표준노드링크 → 헤드유닛용 지도 칸을 만드는 스크립트 |
+| `roadlimit/` | 공공 표준노드링크 -> 헤드유닛용 지도 칸을 만드는 스크립트 |
 | `tests/replay/` | 저장된 logcat을 브릿지에 통과시켜 출력 md5를 기대값과 견주는 시험 |
 | `tools/` | PC에서 쓰는 도구(`hu.py` 원격 셸 등)와 패키지 빌드(`mkpkg.py`) |
-| `docs/` | 서비스 설계 |
+| `docs/` | 서비스 설계(`DESIGN.md`), 판별 기록(`HISTORY.md`) |
 
 ## 판과 태그
 
@@ -25,12 +25,34 @@ DN8 HEV Gen5W 헤드유닛(NEMESIS)에서 순정 내비의 카메라·방지턱�
 
 패키지가 어느 브릿지 판을 싣는지는 `package/PINS`의 `bin/bridge.awk` 줄이 정한다. 그래서 브릿지 후보가 주 가지에 먼저 올라가 있어도 설치용 zip은 바뀌지 않는다. 차에 새 브릿지를 올리는 것은 그 한 줄을 바꾸는 커밋이다.
 
+## 작업 순서
+
+2026-12-04부터 브릿지와 패키지는 이 레포에서 고친다. 검토는 태그와 md5로 한다.
+
+브릿지를 고칠 때는 아래 순서를 따른다.
+
+1. `bridge/bridge.awk`를 고치고 첫 줄의 판 이름을 올린다. 머리말의 판 이력에 한 줄을 적는다.
+2. `make test`를 돌린다. 출력이 바뀐 것이 의도한 것이면 `python3 -I tests/replay/run.py --update`로 기대값을 고치고, 바뀐 입력을 커밋 메시지에 적는다.
+3. 커밋하고 `bridge-v<판>` 태그를 단다. 태그 메시지에 md5를 적는다.
+4. 태그 이름, md5, 앞 판과의 차이(`git diff <앞 태그> <새 태그>`)로 검토한다.
+5. 검토에서 고칠 것이 나오면 판 이름을 올려(r2, r3) 새 태그를 단다. 이미 단 태그는 옮기지 않는다.
+6. `docs/HISTORY.md`에 문제, 판단, 조치를 적는다.
+
+차에 올릴 때는 아래 순서를 따른다.
+
+1. `package/PINS`의 `bin/bridge.awk` 줄을 검토를 마친 태그와 md5로 바꾼다. 패키지 스크립트를 고쳤으면 같은 커밋에 넣는다.
+2. 커밋하고 `pkg-<판>` 태그를 단 뒤 `make package`로 zip을 만든다.
+3. 태그와 zip md5로 검토한다. 검토 전에는 설치하지 않는다.
+4. 설치 후 차에서 확인한 것을 `docs/HISTORY.md`에 적는다.
+
+`PINS`에는 검토를 마친 설치 후보의 태그만 적는다. 검토에서 접힌 판은 태그로 남더라도 `PINS`에 적지 않는다.
+
 ## 만들기
 
 ```
 make prebuilt SRC="<바이너리가 든 zip 또는 폴더>"   # 처음 한 번: .ko와 실행 파일을 prebuilt/<md5>로
 make package                                       # build/dn8.bridge-<판>.zip
-make verify ZIP=<예전 zip>                          # 파일마다 md5·권한 견주기
+make verify ZIP=<예전 zip>                          # 파일마다 md5, 권한 견주기
 ```
 
 - md5가 `PINS`와 다르면 만들지 않는다.
@@ -48,9 +70,9 @@ make test
 
 ## 레포에 넣지 않는 것
 
-- 주행 기록, 재생 입력(`.in`), 지도 원본·칸 파일, 분석 결과: 위치가 들어 있거나 크다.
+- 주행 기록, 재생 입력(`.in`), 지도 원본과 칸 파일, 분석 결과: 위치가 들어 있거나 크다.
 - `.ko`와 실행 파일: md5만 `PINS`에 남긴다. 커널 모듈 원본은 따로 둔다.
-- 주소·토큰: `tools/local.conf`, `local.mk`.
+- 주소, 토큰: `tools/local.conf`, `local.mk`.
 - NEMESIS 배포물과 문서.
 
 ## 이력에 대해

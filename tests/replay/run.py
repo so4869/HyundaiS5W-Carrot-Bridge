@@ -5,7 +5,7 @@
 입력
   - tests/replay/synth/*.in        합성 입력(위치 없음). 항상 돈다.
   - DN8_REPLAY_IN의 폴더들의 *.in   실제 주행 logcat(위치가 있어 레포에 없음). DN8_TILES(지도 칸 폴더)가 있어야 돈다.
-awk 인자는 차의 svc/bridge.sh와 같다(MARK·STATFILE·디버그는 출력에 영향이 없어 뺌).
+awk 인자는 차의 svc/bridge.sh와 같다(MARK, STATFILE, 디버그는 출력에 영향이 없어 뺌).
 DN8_AWK로 awk 명령을 바꿀 수 있다(예: 컨테이너의 busybox awk). PC awk와 유닛 busybox awk의 출력은 같아야 한다.
 --update: 이번에 돈 입력의 기대값을 지금 출력으로 바꾼다(브릿지를 일부러 고쳤을 때만).
 """
