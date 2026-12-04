@@ -1,4 +1,4 @@
-# dn8-bridge
+# S5W-Bridge
 
 DN8 HEV Gen5W 헤드유닛(NEMESIS)에서 순정 내비의 카메라, 방지턱, 제한속도를 읽어 콤마(당근, carrotpilot)로 보내는 `dn8.bridge` 패키지.
 
