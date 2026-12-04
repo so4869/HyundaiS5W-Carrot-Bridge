@@ -23,6 +23,8 @@ DN8 HEV Gen5W 헤드유닛(NEMESIS)에서 순정 내비의 카메라, 방지턱,
 - `pkg-0.4.0-r9e`: 설치용 zip의 판. 태그 메시지에 원래 zip의 md5와 이 태그로 만든 zip의 md5가 있다.
 - `withdrawn/…`: 철회한 판. 주 가지에는 없다.
 
+`pkg-…` 태그마다 그 태그로 만든 zip을 [Releases](https://github.com/so4869/HyundaiS5W-Carrot-Bridge/releases)에 올린다. 차에 설치하지 않은 판은 Pre-release로 표시한다.
+
 패키지가 어느 브릿지 판을 싣는지는 `package/PINS`의 `bin/bridge.awk` 줄이 정한다. 그래서 브릿지 후보가 주 가지에 먼저 올라가 있어도 설치용 zip은 바뀌지 않는다. 차에 새 브릿지를 올리는 것은 그 한 줄을 바꾸는 커밋이다.
 
 ## 작업 순서
@@ -44,6 +46,7 @@ DN8 HEV Gen5W 헤드유닛(NEMESIS)에서 순정 내비의 카메라, 방지턱,
 2. 커밋하고 `pkg-<판>` 태그를 단 뒤 `make package`로 zip을 만든다.
 3. 태그와 zip md5로 검토한다. 검토 전에는 설치하지 않는다.
 4. 설치 후 차에서 확인한 것을 `docs/HISTORY.md`에 적는다.
+5. 태그를 push하고 Releases에 zip을 올린다. 릴리스 글에 zip의 md5와 설치 여부를 적는다.
 
 `PINS`에는 검토를 마친 설치 후보의 태그만 적는다. 검토에서 접힌 판은 태그로 남더라도 `PINS`에 적지 않는다.
 
