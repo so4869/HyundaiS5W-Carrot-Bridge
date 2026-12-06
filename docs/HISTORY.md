@@ -375,7 +375,7 @@ SSD는 원인을 가르지 못해 12/4부터 USB memory로 바꿔 시험하고 �
 - 판단: AP나 bridge를 다시 띄우는 일(검사, 설치, 재부팅)은 차의 속도가 0인지 먼저 확인하고 한다. 검사 script에도 이 확인을 넣는다.
 - 남은 것: 주행 중에 30초씩 두 번 쟀을 때 기록기의 logcat이 core 하나의 4.7%와 6.3%, split이 1.6%와 2.1%를 썼다. bridge awk는 1.8%와 3.3%였다. 기록은 1분에 3.1MB와 4.2MB씩 늘었다. 파일 경계에서 줄이 이어지는지와 주행 전체의 값은 첫 주행 기록에서 본다. 처음 3개 session은 차에서 이름과 비밀번호가 0줄임을 본 뒤에만 PC로 가져온다.
 
-### pkg 0.4.0-r11 (12/6, 설치 안 함)
+### pkg 0.4.0-r11 (12/6, 설치 안 함, pkg 0.4.0-r12로 대체)
 
 - 문제: 주행 중에 CPU를 재 보니 헤드유닛 전체의 idle이 1~16%였다(core 4개). AP의 dnsmasq가 뜬 순간부터 core 하나의 99%를 쓰고 있었다. 한 번도 잠들지 않았고(voluntary context switch 1회) 시간의 78%가 kernel 쪽이었다.
 - 원인: Android의 dnsmasq는 netd가 보내는 명령(`update_dns`, `update_ifaces`)을 stdin으로 받게 고쳐져 있어, select에 늘 fd 0을 넣는다(android-4.4.2_r1 `src/dnsmasq.c`의 `set_android_listeners`). 읽어서 0이 와도 그 fd를 빼지 않는다. `svc/ap.sh`는 stdin을 `/dev/null`로 주고 띄웠고, `/dev/null`은 늘 읽을 수 있다고 나오므로 select가 곧바로 돌아와 쉬지 않고 돌았다. 차의 실행 파일에도 그 명령 문자열이 들어 있다. pkg 0.4.0-r7부터 같은 줄이라 AP를 켠 주행은 모두 이 상태였다.
@@ -387,6 +387,14 @@ SSD는 원인을 가르지 못해 12/4부터 USB memory로 바꿔 시험하고 �
 - 판단: 기록기와 bridge awk의 CPU 판정은 미룬다. idle이 1~16%인 상태에서 잰 값이라 쓸 수 없다. 이 판을 설치한 뒤 다시 잰다.
 - 남은 것: 설치 뒤 dnsmasq의 fd 0과 CPU, `bridge.sh`의 자식 CPU, 헤드유닛 전체 idle을 본다. bridge awk는 v0.6.5r3 그대로이다.
 
+### pkg 0.4.0-r12 (12/6, 설치 안 함)
+
+- 문제: pkg 0.4.0-r11은 fifo가 있는지만 보고 dnsmasq에 물렸다. fifo가 있는데 열 수 없으면 shell이 redirection에서 실패해 dnsmasq를 띄우지도 못한다. 그러면 "dnsmasq ended"로 다시 시도하기를 되풀이해 AP가 뜨지 않는다. 고침 때문에 AP를 잃는 경우가 남아 있었다.
+- 조치: fifo로 가기 전에 subshell에서 한 번 열어 본다(`( : <> $DIN ) 2>/dev/null`). subshell을 쓰는 까닭은 special builtin의 redirection 실패가 대화형이 아닌 shell을 끝낼 수 있어서이다. 열리지 않으면 예전처럼 `/dev/null`로 띄우고 `ap.log`에 한 줄 남긴다. 띄운 뒤의 fd 0 확인은 fifo로 띄운 경우에만 한다.
+- 판단: 이제 가장 나쁜 경우가 pkg 0.4.0-r10과 같은 동작에 기록 한 줄이다. 그래서 세워 둔 차에서 dnsmasq를 따로 하나 띄워 보는 사전 시험은 하지 않는다. 그 시험이 알려 줄 것은 설치 60초 뒤에 같은 것을 알게 되고, 시험 자체가 새 위험이다.
+- 확인: 차의 busybox로 51개 경우를 돌려 모두 통과했다. 더한 것은 권한이 없는 사용자에게 권한 000인 fifo를 준 경우이다. `/dev/null`로 뜨고, 기록은 한 줄이고, shell은 계속 돈다. 같은 경우를 pkg 0.4.0-r11의 `ap.sh`로 돌리면 실패한다.
+- 남은 것: 설치 전에 차의 shell로 문법을 본다. 설치 직전과 직후에 같은 자리에서 헤드유닛 idle, dnsmasq와 `bridge.sh` 자식의 CPU를 잰다. 받아들이는 선은 dnsmasq가 뜬 뒤 2분에 core 하나의 1% 아래, `bridge.sh`의 자식이 5분에 5% 아래이다.
+
 ## 지금 상태 (12/6)
 
 차에 있는 것은 pkg 0.4.0-r10과 bridge v0.6.5r3이다.
@@ -395,6 +403,6 @@ SSD는 원인을 가르지 못해 12/4부터 USB memory로 바꿔 시험하고 �
 
 1. pkg 0.4.0-r9d로 첫 주행: 12/5에 했다.
 2. pkg 0.4.0-r10 설치(pkg 0.4.0-r9e의 내용과 bridge v0.6.5r3): 12/6에 했다.
-3. pkg 0.4.0-r11 설치(CPU를 쓰던 두 곳을 고친 판, 검토 중).
-4. bridge v0.6.5r3로 한 번 주행. 12/6 주행에서 설치 뒤에 달린 구간으로 되는지는 기록을 보고 정한다.
+3. pkg 0.4.0-r12 설치(CPU를 쓰던 두 곳을 고친 판, 검토 중).
+4. bridge v0.6.5r3로 주행. 움직인 시간은 pkg 0.4.0-r10과 pkg 0.4.0-r12에 걸쳐 더한다(bridge awk가 같다).
 5. bridge v0.6.6r6 설치(따로 검토).

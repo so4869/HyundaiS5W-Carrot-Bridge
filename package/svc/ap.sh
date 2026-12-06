@@ -245,14 +245,17 @@ ap_start() {   # 0 = 떴음, 1 = 실패(다시 해 봄), 2 = 설정이 틀림(�
   $BB rm -f $LEASES
   # Android의 dnsmasq는 netd의 명령을 stdin으로 받게 되어 있어 select에 늘 fd 0을 넣는다. stdin이 /dev/null이면 select가 곧바로
   # 돌아오고 read는 0을 주므로 쉬지 않고 돌아 core 하나를 다 쓴다(12-06 주행 중 99%). 읽기와 쓰기로 연 빈 fifo를 주면
-  # 쓰는 쪽이 자기 자신이라 EOF가 없고 읽을 것도 없어 select가 제대로 기다린다. fifo를 못 만들면 예전대로 띄우고 기록에 남긴다.
+  # 쓰는 쪽이 자기 자신이라 EOF가 없고 읽을 것도 없어 select가 제대로 기다린다. fifo를 못 만들거나 못 열면 예전대로 띄우고 기록에 남긴다.
+  # 열리는지는 subshell에서 먼저 본다. 열 수 없는 fifo를 바로 물리면 dnsmasq가 뜨지도 못해 AP가 안 뜬다.
   [ -p $DIN ] || { $BB rm -f $DIN; $BB mkfifo $DIN 2>/dev/null || $BB mknod $DIN p 2>/dev/null; $BB chmod 600 $DIN 2>/dev/null; }
   _da="--interface=$AIF --keep-in-foreground --no-resolv --no-poll --dhcp-authoritative --port=0 --pid-file --bind-interfaces"
   _da="$_da --dhcp-range=$NET.100,$NET.150,255.255.255.0,12h --dhcp-option=3,$APIP --dhcp-option=6,8.8.8.8,1.1.1.1 --dhcp-leasefile=$LEASES"
-  if [ -p $DIN ]; then
+  DQF=
+  if [ -p $DIN ] && ( : <> $DIN ) 2>/dev/null; then
+    DQF=1
     $BB setsid /system/bin/dnsmasq $_da > /dev/null 2>&1 <> $DIN &
   else
-    blog "dnsmasq: no fifo for stdin ($DIN) -> started with /dev/null (it will use a full core)"
+    blog "dnsmasq: no usable fifo for stdin ($DIN) -> started with /dev/null (it will use a full core)"
     $BB setsid /system/bin/dnsmasq $_da > /dev/null 2>&1 < /dev/null &
   fi
   echo "$! $(bootid)" > $DPID
@@ -260,7 +263,7 @@ ap_start() {   # 0 = 떴음, 1 = 실패(다시 해 봄), 2 = 설정이 틀림(�
   dnsmasq_alive || { APFAIL="dnsmasq ended"; return 1; }
   # 띄운 것의 stdin이 정말 그 fifo인지 보고, 60초 뒤에 CPU를 한 번 보게 적어 둔다(아래 고리)
   DQP=$($BB cat $DPID 2>/dev/null); DQP=${DQP%% *}; DQT=$(dq_ticks); DQU=$(up); DQC=1
-  if [ -p $DIN ]; then
+  if [ -n "$DQF" ]; then
     _dqi=$($BB readlink /proc/$DQP/fd/0 2>/dev/null)
     [ "$_dqi" = "$DIN" ] || blog "dnsmasq: stdin is '$_dqi', not the fifo $DIN"
   fi
@@ -293,7 +296,7 @@ fi
 echo $$ > $C/ap.owner
 trap '[ "$($BB cat $C/ap.owner 2>/dev/null)" = $$ ] && ap_stop "service stopped"; exit 0' TERM INT
 boot_wait
-APUP=; APB=10; LASTLOG=; RSUB=; RGW=; DNC=; DNI=; DQP=; DQT=; DQU=; DQC=
+APUP=; APB=10; LASTLOG=; RSUB=; RGW=; DNC=; DNI=; DQP=; DQT=; DQU=; DQC=; DQF=
 say() { [ "$1" != "$LASTLOG" ] && { blog "$1"; LASTLOG=$1; }; }
 # 서비스만 다시 뜬 경우(같은 부팅): 같은 설정의 hostapd·dnsmasq가 살아 있으면 이어받는다(당근이 안 끊기게). 규칙은 비우고 다시 넣는다.
 cfg_load
