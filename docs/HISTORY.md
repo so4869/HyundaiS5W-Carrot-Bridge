@@ -375,6 +375,18 @@ SSD는 원인을 가르지 못해 12/4부터 USB memory로 바꿔 시험하고 �
 - 판단: AP나 bridge를 다시 띄우는 일(검사, 설치, 재부팅)은 차의 속도가 0인지 먼저 확인하고 한다. 검사 script에도 이 확인을 넣는다.
 - 남은 것: 주행 중에 30초씩 두 번 쟀을 때 기록기의 logcat이 core 하나의 4.7%와 6.3%, split이 1.6%와 2.1%를 썼다. bridge awk는 1.8%와 3.3%였다. 기록은 1분에 3.1MB와 4.2MB씩 늘었다. 파일 경계에서 줄이 이어지는지와 주행 전체의 값은 첫 주행 기록에서 본다. 처음 3개 session은 차에서 이름과 비밀번호가 0줄임을 본 뒤에만 PC로 가져온다.
 
+### pkg 0.4.0-r11 (12/6, 설치 안 함)
+
+- 문제: 주행 중에 CPU를 재 보니 헤드유닛 전체의 idle이 1~16%였다(core 4개). AP의 dnsmasq가 뜬 순간부터 core 하나의 99%를 쓰고 있었다. 한 번도 잠들지 않았고(voluntary context switch 1회) 시간의 78%가 kernel 쪽이었다.
+- 원인: Android의 dnsmasq는 netd가 보내는 명령(`update_dns`, `update_ifaces`)을 stdin으로 받게 고쳐져 있어, select에 늘 fd 0을 넣는다(android-4.4.2_r1 `src/dnsmasq.c`의 `set_android_listeners`). 읽어서 0이 와도 그 fd를 빼지 않는다. `svc/ap.sh`는 stdin을 `/dev/null`로 주고 띄웠고, `/dev/null`은 늘 읽을 수 있다고 나오므로 select가 곧바로 돌아와 쉬지 않고 돌았다. 차의 실행 파일에도 그 명령 문자열이 들어 있다. pkg 0.4.0-r7부터 같은 줄이라 AP를 켠 주행은 모두 이 상태였다.
+- 조치: dnsmasq의 stdin을 `/dev/.dn8ap.in` fifo로 주고, 읽기와 쓰기로 연다(`<>`). 쓰는 쪽을 자기가 쥐고 있어 EOF가 오지 않고, 읽을 것이 없어 select가 제대로 기다린다. 따로 도는 process는 두지 않는다. fifo를 만들지 못하면 AP를 포기하지 않고 예전처럼 띄우되 `ap.log`에 한 줄 남긴다.
+- 조치: 띄운 뒤 `/proc/<pid>/fd/0`이 그 fifo인지 본다. 뜬 지 60초가 지나면 dnsmasq가 쓴 CPU를 한 번 보고, core 하나의 50%를 넘으면 `ap.log`에 한 줄 남긴다. 다시 띄우지는 않는다. fifo는 AP를 내릴 때와 패키지를 지울 때 지운다.
+- 문제: `svc/bridge.sh`의 주 고리가 돌 때마다(2~5초) 순정 Wi-Fi가 켜졌는지 `settings get global wifi_on`으로 물었다. `settings`는 app_process를 띄워 한 번에 CPU를 1초쯤 쓴다. 끝난 자식 process의 CPU를 합치니 core 하나의 22%였다.
+- 조치: bcmdhd module은 지금처럼 고리마다 보고, `settings`는 60초에 한 번만 묻고 그 사이에는 기억한 값을 쓴다. 순정 Wi-Fi를 켜면 bcmdhd가 올라와 바로 잡히므로 설정 값이 60초 늦어도 잃는 것이 없다.
+- 확인: 차의 busybox로 38개 경우를 돌려 모두 통과했다. fifo가 없을 때, 이미 있을 때, 그 자리에 보통 파일이 있을 때, 만들 수 없을 때를 보았고, stdin이 fifo이면 띄운 program이 EOF를 받지 않고 기다리는 것을 보았다. 인자는 전과 같다. `settings`는 60초 안에 한 번만 불린다. dnsmasq 자체는 PC에서 돌릴 수 없어, CPU가 실제로 떨어지는지는 차에서 본다.
+- 판단: 기록기와 bridge awk의 CPU 판정은 미룬다. idle이 1~16%인 상태에서 잰 값이라 쓸 수 없다. 이 판을 설치한 뒤 다시 잰다.
+- 남은 것: 설치 뒤 dnsmasq의 fd 0과 CPU, `bridge.sh`의 자식 CPU, 헤드유닛 전체 idle을 본다. bridge awk는 v0.6.5r3 그대로이다.
+
 ## 지금 상태 (12/6)
 
 차에 있는 것은 pkg 0.4.0-r10과 bridge v0.6.5r3이다.
@@ -383,5 +395,6 @@ SSD는 원인을 가르지 못해 12/4부터 USB memory로 바꿔 시험하고 �
 
 1. pkg 0.4.0-r9d로 첫 주행: 12/5에 했다.
 2. pkg 0.4.0-r10 설치(pkg 0.4.0-r9e의 내용과 bridge v0.6.5r3): 12/6에 했다.
-3. bridge v0.6.5r3로 한 번 주행.
-4. bridge v0.6.6r6 설치(따로 검토).
+3. pkg 0.4.0-r11 설치(CPU를 쓰던 두 곳을 고친 판, 검토 중).
+4. bridge v0.6.5r3로 한 번 주행. 12/6 주행에서 설치 뒤에 달린 구간으로 되는지는 기록을 보고 정한다.
+5. bridge v0.6.6r6 설치(따로 검토).

@@ -145,7 +145,15 @@ replug_guard_check() {   # 서비스 시작 때 한 번
   [ "$($BB cat $C/replug.crash 2>/dev/null || echo 0)" -ge 2 ] && { REPLUG_OFF=1; state_set fault replug-disabled; blog "FAULT: two boots in a row ended during a replug -> automatic replug off (to re-enable: rm /data/nemesis/dn8/replug.crash)"; }
   return 0
 }
-stock_wifi_on() { loaded bcmdhd || [ "$(settings get global wifi_on 2>/dev/null)" = 1 ]; }
+# 순정 Wi-Fi가 켜졌는지: bcmdhd module은 고리마다 보고, settings는 60초에 한 번만 묻는다.
+# settings는 app_process를 띄워 한 번에 CPU를 1초쯤 쓴다. 고리마다(2~5초) 물으면 core 하나의 22%였다(12-06 주행 중).
+SWT=; SWV=
+stock_wifi_on() {
+  loaded bcmdhd && return 0
+  read _sw _r < /proc/uptime; _sw=${_sw%%.*}
+  if [ -z "$SWT" ] || [ $(( _sw - SWT )) -ge 60 ]; then SWV=$(settings get global wifi_on 2>/dev/null); SWT=$_sw; fi
+  [ "$SWV" = 1 ]
+}
 
 # ---------- 핫스팟 접속 ----------
 ifx() { $BB cat /sys/class/net/wlan0/ifindex 2>/dev/null; }

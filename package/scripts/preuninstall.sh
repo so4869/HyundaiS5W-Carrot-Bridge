@@ -19,7 +19,7 @@ done
 ip rule del pref 98 2>/dev/null; ip route flush table 177 2>/dev/null
 [ -f /dev/.dn8-ap-fwd0 ] && cat /dev/.dn8-ap-fwd0 > /proc/sys/net/ipv4/ip_forward
 $BB ifconfig kpp0 down 2>/dev/null
-rm -f /dev/.dn8-ap /dev/.dn8-ap-dnat /dev/.dn8-ap-fwd0 /dev/.dn8ap.leases /dev/.dn8-hostapd.log $C/hostapd.conf $C/ap.sig $C/ap.trying $C/ap.owner /data/misc/wifi/dn8ap.conf
+rm -f /dev/.dn8-ap /dev/.dn8-ap-dnat /dev/.dn8-ap-fwd0 /dev/.dn8ap.leases /dev/.dn8ap.in /dev/.dn8-hostapd.log $C/hostapd.conf $C/ap.sig $C/ap.trying $C/ap.owner /data/misc/wifi/dn8ap.conf
 # 업데이트(install --update) 중에는 아무것도 지우지 않는다. update.sh가 /dev/.dn8-updating에 그때 uptime(초)을 적고
 # postinstall이 지운다. /dev는 재부팅하면 비고, 10분 넘은 표시는 무시한다(업데이트가 중간에 죽어 남은 경우, 11-30).
 if [ -f /dev/.dn8-updating ]; then
