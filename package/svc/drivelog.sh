@@ -102,13 +102,6 @@ rec_start() {   # 0.3.3: 세션 내내 logcat 하나 | split. RP = split pid(→
   _w=0; while [ $_w -lt 5 ] && [ ! -s $DLC ]; do sleep 1; _w=$(( _w + 1 )); done
 }
 rec_cur() { $BB ls $SES/logcat-[a-z][a-z][a-z][a-z] 2>/dev/null | $BB tail -1; }   # split이 지금 쓰는 파일(이름순 마지막)
-# 파일 크기(바이트)를 _Z에 둔다. 파일을 읽지 않고 inode의 값을 본다(stat, 안 되면 ls -l의 다섯째 칸). 못 얻으면 빈 값.
-# 이 busybox의 wc -c는 파일을 끝까지 읽는다. 8MB 묶음에 한 번에 CPU 2.5초였고 10초마다 불러 core 하나의 10%를 썼다(12-06 주행 중).
-csize() {
-  _Z=$($BB stat -c %s "$1" 2>/dev/null)
-  case "$_Z" in ''|*[!0-9]*) set -- $($BB ls -l "$1" 2>/dev/null); _Z=$5 ;; esac
-  case "$_Z" in *[!0-9]*) _Z= ;; esac
-}
 # 0.3.3: 지울 순서 = 예전 이름 세션(번호 없음, 0.3.2) 먼저, 그다음 번호 세션을 번호순. glob은 이름순이고 번호는 6자리 0채움.
 INT_OLDG='/data/nemesis/dn8/dlint/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*/logcat-*'
 INT_NEWG='/data/nemesis/dn8/dlint/[0-9][0-9][0-9][0-9][0-9][0-9]-*/logcat-*'

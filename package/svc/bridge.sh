@@ -586,7 +586,7 @@ while :; do
   fi
   # 디버그 파일 상한: 2MB 넘으면 bridge_dbg.old로 옮김(하나만 남김). 약 1분마다 본다.
   DBC=$(( ${DBC:-0} + 1 ))
-  if [ $((DBC % 30)) = 0 ] && [ -f $C/bridge_dbg.txt ] && [ "$($BB wc -c < $C/bridge_dbg.txt)" -gt 2000000 ]; then
+  if [ $((DBC % 30)) = 0 ] && [ -f $C/bridge_dbg.txt ] && { csize $C/bridge_dbg.txt; [ "${_Z:-0}" -gt 2000000 ]; }; then
     $BB mv -f $C/bridge_dbg.txt $C/bridge_dbg.old; blog "debug file over 2 MB -> rotated to bridge_dbg.old"
   fi
   sleep $LSLEEP

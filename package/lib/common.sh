@@ -11,6 +11,13 @@ mkdir -p $C $W
 up() { read _u _r < /proc/uptime; echo ${_u%%.*}; }
 bootid() { $BB cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
 loaded() { $BB grep -q "^$1 " /proc/modules; }
+# 파일 크기(바이트)를 _Z에 둔다. 파일을 읽지 않고 inode의 값을 본다(stat, 안 되면 ls -l의 다섯째 칸). 못 얻으면 빈 값.
+# 이 busybox의 wc -c는 파일을 끝까지 읽는다. 8MB 묶음에 한 번에 CPU 2.5초였고 10초마다 불러 core 하나의 10%를 썼다(12-06 주행 중).
+csize() {
+  _Z=$($BB stat -c %s "$1" 2>/dev/null)
+  case "$_Z" in ''|*[!0-9]*) set -- $($BB ls -l "$1" 2>/dev/null); _Z=$5 ;; esac
+  case "$_Z" in *[!0-9]*) _Z= ;; esac
+}
 # 상태가 바뀔 때만 한 줄. 출력은 NEMESIS가 /data/nemesis/logs/dn8.bridge/<서비스>.log 로 모은다.
 blog() { echo "$($BB date '+%m-%d %H:%M:%S') $*"; }
 toast() { am broadcast -a com.hkmc.intent.action.TOAST -e com.hkmc.intent.extra.TOAST_MESSAGE "$1" --ez com.hkmc.intent.extra.TOAST_POPUPSHOWING true >/dev/null 2>&1 & }
